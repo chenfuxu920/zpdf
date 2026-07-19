@@ -64,14 +64,24 @@ impl CidWidths {
         }
         // CJK CID fonts (Type0 / GBK-EUC-H / Identity-H) typically have /W
         // arrays covering only CJK CIDs, with /DW defaulting to 1000 (full em).
-        // When ASCII CIDs (0x20-0x7E) miss /W, /DW=1000 would make Latin/digit
-        // chars 2× too wide (e.g., 'Wuhan' rendered at 12pt/char instead of 6pt).
-        // ASCII glyphs in CJK fonts are half-width (~0.5 em), matching
-        // SimSun/SimHei/DengXian and the common CJK-Latin subset ratio.
-        // Apply 0.5× to the ASCII range on /W miss; CJK CIDs keep /DW (correct
-        // by coincidence: full em = CJK width). Real fix would consult the
-        // embedded TTF's hmtx table, but most CJK PDFs don't embed the font.
-        if (0x20..=0x7E).contains(&cid) {
+        // When ASCII CIDs miss /W, /DW=1000 would make Latin/digit chars 2× too
+        // wide (e.g., 'Wuhan' rendered at 12pt/char instead of 6pt). ASCII
+        // glyphs in CJK fonts are half-width (~0.5 em), matching SimSun/SimHei/
+        // DengXian and the common CJK-Latin subset ratio.
+        //
+        // The ASCII CID range depends on the CMap type — both must be covered:
+        //   • Predefined legacy CJK CMaps (GBK-EUC-H/B5pc/…): CidCMap::legacy()
+        //     installs cid_ranges [(1, 0x20, 0x7E, 1)], so ASCII byte 0x20 →
+        //     CID 1 … 0x7E → CID 95. CJK 2-byte codes hit no range and fall to
+        //     CID 0 (see CidCMap::code_to_cid), which is outside 1..=0x7E and
+        //     correctly keeps /DW (full em = CJK width).
+        //   • Identity-H: CID = GID (2-byte big-endian), ASCII chars 0x20-0x7E
+        //     sit at CIDs 0x20-0x7E. CJK GIDs are typically >0x7E.
+        // Union 1..=0x7E covers both; CIDs 96..=126 are unused by legacy CMaps
+        // and rare as CJK GIDs in Identity-H (and /W usually lists them when
+        // embedded). Real fix would consult the embedded TTF's hmtx table, but
+        // most CJK PDFs don't embed the font.
+        if (1..=0x7E).contains(&cid) {
             return self.default_width * 0.5;
         }
         self.default_width
@@ -2123,28 +2133,44 @@ mod tests {
     // --- ASCII half-width fallback for CJK CID fonts ---
     // Chinese invoice PDFs use Type0 CID fonts (GBK-EUC-H / Identity-H) whose
     // /W array covers only CJK CIDs, with /DW defaulting to 1000 (full em).
-    // When glyph_advance() looks up an ASCII CID (0x20-0x7E) it misses /W and
-    // falls back to /DW=1000, making Latin/digit chars 2× too wide (e.g.,
-    // 'Wuhan' rendered at 12pt/char instead of 6pt). ASCII glyphs in CJK fonts
-    // are half-width (~0.5 em), so CidWidths::get applies 0.5× to the ASCII
-    // range on /W miss. CJK CIDs keep /DW (correct by coincidence: full em).
+    // When glyph_advance() looks up an ASCII CID it misses /W and falls back
+    // to /DW=1000, making Latin/digit chars 2× too wide (e.g., 'Wuhan'
+    // rendered at 12pt/char instead of 6pt). ASCII glyphs in CJK fonts are
+    // half-width (~0.5 em), so CidWidths::get applies 0.5× to the ASCII range
+    // on /W miss. CJK CIDs keep /DW (correct by coincidence: full em).
+    //
+    // The ASCII CID range is CMap-dependent (see CidCMap::legacy / code_to_cid):
+    //   • GBK-EUC-H and other legacy CJK CMaps: ASCII byte 0x20-0x7E → CID 1-95
+    //     (cid_ranges [(1, 0x20, 0x7E, 1)]). '0' (0x30) → CID 17, 'A' (0x41)
+    //     → CID 34, ' ' (0x20) → CID 1.
+    //   • Identity-H: CID = GID, ASCII 0x20-0x7E → CID 0x20-0x7E.
+    // The fallback range 1..=0x7E covers both; CJK CIDs (0 for legacy CMaps,
+    // high GIDs for Identity-H) fall outside and keep /DW.
 
     #[test]
     fn cid_widths_ascii_uses_half_default_when_w_misses() {
         // /W empty, /DW=1000 (PDF spec default). ASCII must be 500, CJK 1000.
         let cw = CidWidths::new(1000.0);
-        assert_eq!(cw.get(b'A' as u16), 500.0, "ASCII 'A' must be 0.5× /DW");
-        assert_eq!(cw.get(b'0' as u16), 500.0, "ASCII '0' must be 0.5× /DW");
-        assert_eq!(cw.get(b' ' as u16), 500.0, "ASCII space must be 0.5× /DW");
-        assert_eq!(cw.get(0x7E), 500.0, "ASCII '~' (0x7E) must be 0.5× /DW");
+        // GBK-EUC-H CIDs (legacy CMap: CID = byte − 0x1F):
+        assert_eq!(cw.get(1), 500.0, "GBK-EUC-H ASCII ' ' (byte 0x20 → CID 1) must be 0.5× /DW");
+        assert_eq!(cw.get(17), 500.0, "GBK-EUC-H ASCII '0' (byte 0x30 → CID 17) must be 0.5× /DW");
+        assert_eq!(cw.get(34), 500.0, "GBK-EUC-H ASCII 'A' (byte 0x41 → CID 34) must be 0.5× /DW");
+        assert_eq!(cw.get(95), 500.0, "GBK-EUC-H ASCII '~' (byte 0x7E → CID 95) must be 0.5× /DW");
+        // Identity-H CIDs (CID = GID = byte):
+        assert_eq!(cw.get(0x20), 500.0, "Identity-H ASCII ' ' (CID 0x20) must be 0.5× /DW");
+        assert_eq!(cw.get(0x30), 500.0, "Identity-H ASCII '0' (CID 0x30) must be 0.5× /DW");
+        assert_eq!(cw.get(0x41), 500.0, "Identity-H ASCII 'A' (CID 0x41) must be 0.5× /DW");
+        assert_eq!(cw.get(0x7E), 500.0, "Identity-H ASCII '~' (CID 0x7E) must be 0.5× /DW");
     }
 
     #[test]
     fn cid_widths_cjk_keeps_full_default_when_w_misses() {
-        // CJK codepoints (e.g., '中' = 0x4E2D) are not in 0x20-0x7E, so they
-        // keep /DW=1000 (full em = correct CJK width).
+        // CJK codepoints keep /DW=1000 (full em = correct CJK width).
         let cw = CidWidths::new(1000.0);
-        assert_eq!(cw.get(0x4E2D), 1000.0, "CJK '中' must keep full /DW");
+        // GBK-EUC-H CJK chars fall to CID 0 (no cid_range matches 2-byte codes):
+        assert_eq!(cw.get(0), 1000.0, "GBK-EUC-H CJK fallback CID 0 must keep full /DW");
+        // Identity-H CJK GIDs are typically high; they keep /DW too:
+        assert_eq!(cw.get(0x4E2D), 1000.0, "CJK '中' GID must keep full /DW");
         assert_eq!(cw.get(0x9FFF), 1000.0, "CJK high range must keep full /DW");
         assert_eq!(cw.get(0x3000), 1000.0, "CJK punct must keep full /DW");
     }
@@ -2153,10 +2179,12 @@ mod tests {
     fn cid_widths_explicit_w_entry_overrides_ascii_fallback() {
         // If /W explicitly lists an ASCII CID, use it verbatim (don't halve).
         let mut cw = CidWidths::new(1000.0);
-        cw.set(b'A' as u16, 667.0); // typical Helvetica-ish width
-        assert_eq!(cw.get(b'A' as u16), 667.0, "explicit /W entry wins");
-        // But an ASCII char not in /W still gets 0.5× /DW.
-        assert_eq!(cw.get(b'B' as u16), 500.0);
+        // GBK-EUC-H CID 34 = 'A'; Identity-H CID 0x41 = 'A'.
+        cw.set(34, 667.0); // typical Helvetica-ish width for 'A' in GBK-EUC-H
+        assert_eq!(cw.get(34), 667.0, "explicit /W entry wins for GBK-EUC-H 'A'");
+        // But an ASCII CID not in /W still gets 0.5× /DW.
+        assert_eq!(cw.get(17), 500.0, "GBK-EUC-H '0' (CID 17) still 0.5× /DW");
+        assert_eq!(cw.get(0x41), 500.0, "Identity-H 'A' (CID 0x41) still 0.5× /DW");
     }
 
     // Note: glyph_advance() for Type0CidType2 directly delegates to
