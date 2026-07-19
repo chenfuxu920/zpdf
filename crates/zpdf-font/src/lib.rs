@@ -59,7 +59,22 @@ impl CidWidths {
     }
 
     pub fn get(&self, cid: u16) -> f64 {
-        self.widths.get(&cid).copied().unwrap_or(self.default_width)
+        if let Some(&w) = self.widths.get(&cid) {
+            return w;
+        }
+        // CJK CID fonts (Type0 / GBK-EUC-H / Identity-H) typically have /W
+        // arrays covering only CJK CIDs, with /DW defaulting to 1000 (full em).
+        // When ASCII CIDs (0x20-0x7E) miss /W, /DW=1000 would make Latin/digit
+        // chars 2× too wide (e.g., 'Wuhan' rendered at 12pt/char instead of 6pt).
+        // ASCII glyphs in CJK fonts are half-width (~0.5 em), matching
+        // SimSun/SimHei/DengXian and the common CJK-Latin subset ratio.
+        // Apply 0.5× to the ASCII range on /W miss; CJK CIDs keep /DW (correct
+        // by coincidence: full em = CJK width). Real fix would consult the
+        // embedded TTF's hmtx table, but most CJK PDFs don't embed the font.
+        if (0x20..=0x7E).contains(&cid) {
+            return self.default_width * 0.5;
+        }
+        self.default_width
     }
 
     /// Explicitly-set width for `cid`, or `None` if it falls back to the default.
@@ -2104,4 +2119,51 @@ mod tests {
         );
         assert!(font.cid_to_gid.is_none());
     }
+
+    // --- ASCII half-width fallback for CJK CID fonts ---
+    // Chinese invoice PDFs use Type0 CID fonts (GBK-EUC-H / Identity-H) whose
+    // /W array covers only CJK CIDs, with /DW defaulting to 1000 (full em).
+    // When glyph_advance() looks up an ASCII CID (0x20-0x7E) it misses /W and
+    // falls back to /DW=1000, making Latin/digit chars 2× too wide (e.g.,
+    // 'Wuhan' rendered at 12pt/char instead of 6pt). ASCII glyphs in CJK fonts
+    // are half-width (~0.5 em), so CidWidths::get applies 0.5× to the ASCII
+    // range on /W miss. CJK CIDs keep /DW (correct by coincidence: full em).
+
+    #[test]
+    fn cid_widths_ascii_uses_half_default_when_w_misses() {
+        // /W empty, /DW=1000 (PDF spec default). ASCII must be 500, CJK 1000.
+        let cw = CidWidths::new(1000.0);
+        assert_eq!(cw.get(b'A' as u16), 500.0, "ASCII 'A' must be 0.5× /DW");
+        assert_eq!(cw.get(b'0' as u16), 500.0, "ASCII '0' must be 0.5× /DW");
+        assert_eq!(cw.get(b' ' as u16), 500.0, "ASCII space must be 0.5× /DW");
+        assert_eq!(cw.get(0x7E), 500.0, "ASCII '~' (0x7E) must be 0.5× /DW");
+    }
+
+    #[test]
+    fn cid_widths_cjk_keeps_full_default_when_w_misses() {
+        // CJK codepoints (e.g., '中' = 0x4E2D) are not in 0x20-0x7E, so they
+        // keep /DW=1000 (full em = correct CJK width).
+        let cw = CidWidths::new(1000.0);
+        assert_eq!(cw.get(0x4E2D), 1000.0, "CJK '中' must keep full /DW");
+        assert_eq!(cw.get(0x9FFF), 1000.0, "CJK high range must keep full /DW");
+        assert_eq!(cw.get(0x3000), 1000.0, "CJK punct must keep full /DW");
+    }
+
+    #[test]
+    fn cid_widths_explicit_w_entry_overrides_ascii_fallback() {
+        // If /W explicitly lists an ASCII CID, use it verbatim (don't halve).
+        let mut cw = CidWidths::new(1000.0);
+        cw.set(b'A' as u16, 667.0); // typical Helvetica-ish width
+        assert_eq!(cw.get(b'A' as u16), 667.0, "explicit /W entry wins");
+        // But an ASCII char not in /W still gets 0.5× /DW.
+        assert_eq!(cw.get(b'B' as u16), 500.0);
+    }
+
+    // Note: glyph_advance() for Type0CidType2 directly delegates to
+    // cid_widths.get(glyph_id) (see line 631-633), so the ASCII half-width
+    // behavior is end-to-end verified by the CidWidths tests above.
+    // A direct glyph_advance test would require constructing a LoadedFont,
+    // whose new_with_data() requires embedded font data (Vec<u8>); for the
+    // /W-empty case, that's an unusual setup better tested at the CidWidths
+    // level where the policy actually lives.
 }
