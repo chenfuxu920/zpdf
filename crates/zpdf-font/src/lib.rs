@@ -62,25 +62,24 @@ impl CidWidths {
         if let Some(&w) = self.widths.get(&cid) {
             return w;
         }
-        // CJK CID fonts (Type0 / GBK-EUC-H / Identity-H) typically have /W
-        // arrays covering only CJK CIDs, with /DW defaulting to 1000 (full em).
-        // When ASCII CIDs miss /W, /DW=1000 would make Latin/digit chars 2× too
-        // wide (e.g., 'Wuhan' rendered at 12pt/char instead of 6pt). ASCII
-        // glyphs in CJK fonts are half-width (~0.5 em), matching SimSun/SimHei/
-        // DengXian and the common CJK-Latin subset ratio.
+        // Last-resort fallback when /W misses and no embedded hmtx is available
+        // (non-embedded fonts, or legacy CMaps where hmtx lookup is unreliable).
         //
-        // The ASCII CID range depends on the CMap type — both must be covered:
-        //   • Predefined legacy CJK CMaps (GBK-EUC-H/B5pc/…): CidCMap::legacy()
-        //     installs cid_ranges [(1, 0x20, 0x7E, 1)], so ASCII byte 0x20 →
-        //     CID 1 … 0x7E → CID 95. CJK 2-byte codes hit no range and fall to
-        //     CID 0 (see CidCMap::code_to_cid), which is outside 1..=0x7E and
-        //     correctly keeps /DW (full em = CJK width).
-        //   • Identity-H: CID = GID (2-byte big-endian), ASCII chars 0x20-0x7E
-        //     sit at CIDs 0x20-0x7E. CJK GIDs are typically >0x7E.
-        // Union 1..=0x7E covers both; CIDs 96..=126 are unused by legacy CMaps
-        // and rare as CJK GIDs in Identity-H (and /W usually lists them when
-        // embedded). Real fix would consult the embedded TTF's hmtx table, but
-        // most CJK PDFs don't embed the font.
+        // CJK CID fonts typically have /W covering only CJK CIDs, with /DW
+        // defaulting to 1000 (full em). When ASCII CIDs miss /W, /DW=1000 would
+        // make Latin/digit chars 2× too wide. ASCII glyphs in CJK fonts are
+        // half-width (~0.5 em), so we apply 0.5× to the ASCII CID range.
+        //
+        // This heuristic is only safe for predefined legacy CJK CMaps
+        // (GBK-EUC-H/B5pc/…): CidCMap::legacy() installs cid_ranges
+        // [(1, 0x20, 0x7E, 1)], so ASCII byte 0x20 → CID 1 … 0x7E → CID 95.
+        // CJK 2-byte codes fall to CID 0, outside 1..=0x7E, keeping /DW.
+        //
+        // For Identity-H, glyph_advance() consults the embedded TTF's hmtx
+        // table BEFORE reaching here, so this heuristic is only hit when the
+        // font has no embedded data. Identity-H subset fonts assign small
+        // sequential GIDs to CJK glyphs (e.g. GID 1-60 for a 61-glyph subset),
+        // which the 1..=0x7E range would wrongly halve — hmtx avoids that.
         if (1..=0x7E).contains(&cid) {
             return self.default_width * 0.5;
         }
@@ -652,8 +651,42 @@ impl LoadedFont {
         if self.is_type3() {
             return self.type3_glyph_width(glyph_id);
         }
-        // For CID fonts, always prefer the PDF /W array — it's authoritative
+        // For CID fonts, prefer the PDF /W array — it's authoritative
         if matches!(self.font_type, PdfFontType::Type0CidType2) {
+            // /W explicit entry wins
+            if let Some(w) = self.cid_widths.get_opt(glyph_id) {
+                return w;
+            }
+            // /W miss: for Identity-H fonts with embedded font data, consult
+            // the TrueType hmtx table before falling back to the ASCII
+            // half-width heuristic in CidWidths::get. Identity-H subset fonts
+            // assign small sequential GIDs to CJK glyphs (e.g. GID 1-60 for a
+            // 61-glyph subset), which the 1..=0x7E heuristic would wrongly
+            // halve — causing CJK text to render at half width and overlap.
+            // Legacy CJK CMaps (GBK-EUC-H etc.) keep the heuristic: their
+            // CID 1-95 reliably maps to ASCII, and embedded legacy subsets
+            // may lack a usable CID→GID map for hmtx lookup.
+            let is_identity = self
+                .cid_cmap
+                .as_ref()
+                .map(|c| c.identity)
+                .unwrap_or(true);
+            if is_identity {
+                if let Some(data) = &self.font_data {
+                    if let Ok(mut face) = ttf_parser::Face::parse(data, self.face_index) {
+                        self.apply_variations(&mut face);
+                        let gid = self
+                            .cid_to_gid
+                            .as_ref()
+                            .and_then(|m| m.get(&glyph_id).copied())
+                            .unwrap_or(glyph_id);
+                        if let Some(a) = face.glyph_hor_advance(ttf_parser::GlyphId(gid)) {
+                            return a as f64 * 1000.0 / self.units_per_em;
+                        }
+                    }
+                }
+            }
+            // Last resort: /W miss + no hmtx → ASCII half-width heuristic
             return self.cid_widths.get(glyph_id);
         }
         // For simple TrueType, try the font program's hmtx table
@@ -2131,8 +2164,13 @@ mod tests {
     }
 
     // --- ASCII half-width fallback for CJK CID fonts ---
+    // These tests cover the CidWidths::get() fallback layer directly. For
+    // Identity-H fonts with embedded TrueType data, glyph_advance() consults
+    // the hmtx table BEFORE reaching this fallback (see glyph_advance), so the
+    // heuristic here only fires for non-embedded fonts or legacy CMaps.
+    //
     // Chinese invoice PDFs use Type0 CID fonts (GBK-EUC-H / Identity-H) whose
-    // /W array covers only CJK CIDs, with /DW defaulting to 1000 (full em).
+    // /W array covers only some CIDs, with /DW defaulting to 1000 (full em).
     // When glyph_advance() looks up an ASCII CID it misses /W and falls back
     // to /DW=1000, making Latin/digit chars 2× too wide (e.g., 'Wuhan'
     // rendered at 12pt/char instead of 6pt). ASCII glyphs in CJK fonts are
@@ -2144,8 +2182,14 @@ mod tests {
     //     (cid_ranges [(1, 0x20, 0x7E, 1)]). '0' (0x30) → CID 17, 'A' (0x41)
     //     → CID 34, ' ' (0x20) → CID 1.
     //   • Identity-H: CID = GID, ASCII 0x20-0x7E → CID 0x20-0x7E.
-    // The fallback range 1..=0x7E covers both; CJK CIDs (0 for legacy CMaps,
-    // high GIDs for Identity-H) fall outside and keep /DW.
+    // The fallback range 1..=0x7E covers both.
+    //
+    // IMPORTANT: Identity-H subset fonts assign small sequential GIDs to CJK
+    // glyphs (e.g. GID 1-60 for a 61-glyph KaiTi subset). At the CidWidths::get()
+    // level these would be wrongly halved — but glyph_advance() avoids this by
+    // consulting hmtx first for Identity-H fonts with embedded data. The test
+    // cid_widths_identity_h_cjk_low_gid_documents_this_limitation verifies the
+    // fallback behavior so the hmtx bypass in glyph_advance() is understood.
 
     #[test]
     fn cid_widths_ascii_uses_half_default_when_w_misses() {
@@ -2169,10 +2213,31 @@ mod tests {
         let cw = CidWidths::new(1000.0);
         // GBK-EUC-H CJK chars fall to CID 0 (no cid_range matches 2-byte codes):
         assert_eq!(cw.get(0), 1000.0, "GBK-EUC-H CJK fallback CID 0 must keep full /DW");
-        // Identity-H CJK GIDs are typically high; they keep /DW too:
+        // Identity-H CJK GIDs above the ASCII range keep /DW too:
         assert_eq!(cw.get(0x4E2D), 1000.0, "CJK '中' GID must keep full /DW");
         assert_eq!(cw.get(0x9FFF), 1000.0, "CJK high range must keep full /DW");
         assert_eq!(cw.get(0x3000), 1000.0, "CJK punct must keep full /DW");
+    }
+
+    #[test]
+    fn cid_widths_identity_h_cjk_low_gid_documents_this_limitation() {
+        // Identity-H subset fonts assign small sequential GIDs to CJK glyphs
+        // (e.g. a 61-glyph KaiTi subset: GID 1-60). At the CidWidths::get()
+        // fallback level, these CJK GIDs fall in 1..=0x7E and WOULD be halved
+        // — this is the known limitation of the heuristic. glyph_advance()
+        // avoids it by consulting the embedded TTF's hmtx table FIRST for
+        // Identity-H fonts with embedded data, so this fallback is never
+        // reached in practice for those fonts. This test documents the
+        // fallback-layer behavior so the hmtx bypass is understood.
+        let cw = CidWidths::new(1000.0);
+        // A CJK glyph at GID 5 in a 61-glyph Identity-H subset:
+        assert_eq!(
+            cw.get(5),
+            500.0,
+            "CidWidths::get fallback halves low CJK GIDs — glyph_advance bypasses this via hmtx"
+        );
+        // The fix lives in glyph_advance(), not here: for Identity-H fonts
+        // with embedded data, hmtx gives the correct full-width advance.
     }
 
     #[test]
@@ -2187,11 +2252,10 @@ mod tests {
         assert_eq!(cw.get(0x41), 500.0, "Identity-H 'A' (CID 0x41) still 0.5× /DW");
     }
 
-    // Note: glyph_advance() for Type0CidType2 directly delegates to
-    // cid_widths.get(glyph_id) (see line 631-633), so the ASCII half-width
-    // behavior is end-to-end verified by the CidWidths tests above.
-    // A direct glyph_advance test would require constructing a LoadedFont,
-    // whose new_with_data() requires embedded font data (Vec<u8>); for the
-    // /W-empty case, that's an unusual setup better tested at the CidWidths
-    // level where the policy actually lives.
+    // Note: glyph_advance() for Type0CidType2 now consults the embedded TTF's
+    // hmtx table for Identity-H fonts before falling back to CidWidths::get.
+    // The CidWidths tests above verify the fallback-layer heuristic; the
+    // end-to-end Identity-H subset behavior is verified by the project-level
+    // test zpdf_cjk_identity_h_width_test (renders real dzfp PDFs and checks
+    // CJK glyph advances match pymupdf ground truth).
 }
