@@ -5,6 +5,8 @@ use std::io::Write;
 use std::path::Path;
 use std::process;
 
+mod convert;
+
 fn main() {
     // RUST_LOG-controlled diagnostics (e.g. RUST_LOG=zpdf_font=warn). Defaults to
     // silent so normal CLI output stays clean.
@@ -18,7 +20,7 @@ fn main() {
     if args.len() < 2 {
         eprintln!("Usage: zpdf <command> [args...]");
         eprintln!(
-            "Commands: info, dump, render, text, tables, forms, outline, links, struct, signatures, attachments, compare, debug-stream, fill, pages, set-meta, stamp"
+            "Commands: info, dump, render, text, search, convert, tables, forms, outline, links, struct, signatures, attachments, compare, debug-stream, fill, merge, split, optimize, annotate, sign, pages, set-meta, stamp, export-pptx, export-svg"
         );
         process::exit(1);
     }
@@ -28,6 +30,8 @@ fn main() {
         "dump" => cmd_dump(&args[2..]),
         "render" => cmd_render(&args[2..]),
         "text" => cmd_text(&args[2..]),
+        "search" => cmd_search(&args[2..]),
+        "convert" => convert::run(&args[2..]),
         "tables" => cmd_tables(&args[2..]),
         "forms" => cmd_forms(&args[2..]),
         "outline" => cmd_outline(&args[2..]),
@@ -38,9 +42,18 @@ fn main() {
         "compare" => cmd_compare(&args[2..]),
         "debug-stream" => cmd_debug_stream(&args[2..]),
         "fill" => cmd_fill(&args[2..]),
+        "merge" => cmd_merge(&args[2..]),
+        "split" => cmd_split(&args[2..]),
+        "optimize" => cmd_optimize(&args[2..]),
+        "annotate" => cmd_annotate(&args[2..]),
+        "redact" => cmd_redact(&args[2..]),
+        "validate" => cmd_validate(&args[2..]),
+        "sign" => cmd_sign(&args[2..]),
         "pages" => cmd_pages(&args[2..]),
         "set-meta" => cmd_set_meta(&args[2..]),
         "stamp" => cmd_stamp(&args[2..]),
+        "export-pptx" => cmd_export_pptx(&args[2..]),
+        "export-svg" => cmd_export_svg(&args[2..]),
         other => {
             eprintln!("Unknown command: {other}");
             process::exit(1);
@@ -56,7 +69,7 @@ fn main() {
 /// Pull an optional `--password <pw>` out of an argument list, returning the
 /// remaining args and the password. Lets every document command accept it
 /// uniformly without each flag loop having to know about it.
-fn extract_password(args: &[String]) -> (Vec<String>, Option<String>) {
+pub(crate) fn extract_password(args: &[String]) -> (Vec<String>, Option<String>) {
     let mut rest = Vec::new();
     let mut password = None;
     let mut i = 0;
@@ -83,7 +96,7 @@ fn extract_password(args: &[String]) -> (Vec<String>, Option<String>) {
 }
 
 /// Read and open a PDF, optionally with a decryption password.
-fn open_document(path: &str, password: Option<&str>) -> zpdf::Result<zpdf::PdfDocument> {
+pub(crate) fn open_document(path: &str, password: Option<&str>) -> zpdf::Result<zpdf::PdfDocument> {
     let data = fs::read(path).map_err(zpdf::Error::Io)?;
     match password {
         Some(pw) => zpdf::PdfDocument::open_with_password(data, pw.as_bytes()),
@@ -524,12 +537,49 @@ fn print_struct_elem(elem: &zpdf::StructElem, depth: usize) {
 /// explicitly so it is never read as full validation.
 fn cmd_signatures(args: &[String]) -> zpdf::Result<()> {
     let (args, password) = extract_password(args);
-    if args.is_empty() {
-        eprintln!("Usage: zpdf signatures <file.pdf> [--password <pw>]");
-        process::exit(1);
-    }
 
-    let doc = open_document(&args[0], password.as_deref())?;
+    // Optional --trust <roots.pem>: also verify each signature's certificate
+    // chain against the provided anchors.
+    let mut input: Option<&str> = None;
+    let mut trust_path: Option<&str> = None;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--trust" => {
+                trust_path = args.get(i + 1).map(String::as_str);
+                i += 2;
+            }
+            other if !other.starts_with('-') => {
+                if input.is_none() {
+                    input = Some(other);
+                }
+                i += 1;
+            }
+            _ => i += 1,
+        }
+    }
+    let Some(input) = input else {
+        eprintln!("Usage: zpdf signatures <file.pdf> [--password <pw>] [--trust <roots.pem>]");
+        process::exit(1);
+    };
+    let anchors = match trust_path {
+        Some(path) => {
+            let data = fs::read(path).map_err(zpdf::Error::Io)?;
+            let anchors = zpdf::trust::parse_trust_anchors(&data);
+            if anchors.is_empty() {
+                eprintln!("No certificates found in {path}");
+                process::exit(1);
+            }
+            Some(anchors)
+        }
+        None => None,
+    };
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .ok();
+
+    let doc = open_document(input, password.as_deref())?;
     let sigs = doc.signatures();
     if sigs.is_empty() {
         println!("No digital signatures (/Sig fields).");
@@ -600,6 +650,25 @@ fn cmd_signatures(args: &[String]) -> zpdf::Result<()> {
 
         if s.is_cryptographically_valid() {
             println!("    => Cryptographically sound (bytes intact + signature valid); trust anchor NOT validated");
+        }
+
+        // Certificate-chain verification against the provided anchors.
+        if let Some(anchors) = &anchors {
+            let verdict = match &s.cms_blob {
+                Some(blob) => zpdf::trust::verify_certificate_chain(blob, anchors, now),
+                None => zpdf::trust::ChainStatus::Unsupported("no CMS blob in signature".into()),
+            };
+            match verdict {
+                zpdf::trust::ChainStatus::Trusted(names) => {
+                    println!("    Trust chain: TRUSTED ({})", names.join(" → "));
+                }
+                zpdf::trust::ChainStatus::Untrusted(why) => {
+                    println!("    Trust chain: UNTRUSTED — {why}");
+                }
+                zpdf::trust::ChainStatus::Unsupported(why) => {
+                    println!("    Trust chain: unsupported — {why}");
+                }
+            }
         }
     }
 
@@ -722,6 +791,13 @@ fn cmd_attachments(args: &[String]) -> zpdf::Result<()> {
             }
         };
         if let Err(e) = file.write_all(&bytes) {
+            drop(file);
+            if let Err(cleanup) = fs::remove_file(&path) {
+                eprintln!(
+                    "  warning: could not remove partial extraction {}: {cleanup}",
+                    path.display()
+                );
+            }
             eprintln!("  skip {:?}: {e}", ef.name);
             continue;
         }
@@ -769,13 +845,15 @@ fn collect_attachments(doc: &zpdf::PdfDocument) -> Vec<zpdf::EmbeddedFile> {
         .collect();
 
     let mut associated = doc.associated_files();
+    associated.truncate(MAX_ATTACHMENTS);
     let pages = doc.page_count().min(MAX_PAGES_SCANNED);
     for pi in 0..pages {
         if associated.len() >= MAX_ATTACHMENTS {
             break;
         }
         if let Ok(page) = doc.page(pi) {
-            associated.extend(doc.page_associated_files(&page));
+            let remaining = MAX_ATTACHMENTS - associated.len();
+            associated.extend(doc.page_associated_files(&page).into_iter().take(remaining));
         }
     }
 
@@ -983,10 +1061,16 @@ fn cmd_compare(args: &[String]) -> zpdf::Result<()> {
         }
     }
 
-    let channels = (total * 3) as f64;
-    let mae = sum_abs as f64 / channels;
-    let rmse = (sum_sq as f64 / channels).sqrt();
-    let pct = diff_pixels as f64 / total as f64 * 100.0;
+    let (mae, rmse, pct) = if total == 0 {
+        (0.0, 0.0, 0.0)
+    } else {
+        let channels = total as f64 * 3.0;
+        (
+            sum_abs as f64 / channels,
+            (sum_sq as f64 / channels).sqrt(),
+            diff_pixels as f64 / total as f64 * 100.0,
+        )
+    };
 
     println!("Compare: {a_path}  vs  {b_path}");
     println!("  Size: {w}x{h} ({total} px)");
@@ -1021,7 +1105,14 @@ fn cmd_text(args: &[String]) -> zpdf::Result<()> {
         match args[i].as_str() {
             "-p" => {
                 i += 1;
-                page_num = args.get(i).and_then(|s| s.parse().ok()).unwrap_or(1);
+                page_num = args
+                    .get(i)
+                    .and_then(|s| s.parse().ok())
+                    .filter(|&page| page > 0)
+                    .unwrap_or_else(|| {
+                        eprintln!("-p requires a positive page number");
+                        process::exit(2);
+                    });
             }
             "--all" => all = true,
             "--struct" => use_struct = true,
@@ -1039,27 +1130,28 @@ fn cmd_text(args: &[String]) -> zpdf::Result<()> {
         eprintln!("(no structure tree; falling back to geometric reading order)");
     }
 
-    let page_indices: Vec<usize> = if all {
-        (0..doc.page_count()).collect()
+    let (first_page, end_page) = if all {
+        (0, doc.page_count())
     } else {
-        vec![page_num.saturating_sub(1)]
+        let page_index = page_num - 1;
+        // Validate once before constructing the one-page range.
+        let _ = doc.page(page_index)?;
+        (page_index, page_index + 1)
     };
 
     // ICC transforms are per-document; share the cache across pages.
     let mut icc_cache = zpdf::IccCache::new();
 
-    for &pi in &page_indices {
+    for pi in first_page..end_page {
         let page = doc.page(pi)?;
         let mut font_cache = doc.load_page_fonts(&page);
         let content_bytes = doc.page_content_bytes(&page)?;
-        let mut image_cache = zpdf::ImageCache::new();
 
         let mut spans: Vec<zpdf::TextSpan> = Vec::new();
         {
             let interpreter = zpdf::ContentInterpreter::new(page.effective_box())
                 .with_fonts(&mut font_cache)
                 .with_document(doc.file(), &page.resources)
-                .with_images(&mut image_cache)
                 .with_colors(&mut icc_cache)
                 .with_text_sink(&mut spans)
                 .with_operand_stack_limit(doc.file().limits().max_operand_stack_depth as usize);
@@ -1076,6 +1168,96 @@ fn cmd_text(args: &[String]) -> zpdf::Result<()> {
         println!("{text}");
     }
 
+    Ok(())
+}
+
+/// Search for a text string across pages, printing page number, match
+/// rectangle (PDF user space, y-up) and the matched line as context.
+fn cmd_search(args: &[String]) -> zpdf::Result<()> {
+    let (args, password) = extract_password(args);
+    if args.len() < 2 {
+        eprintln!(
+            "Usage: zpdf search <file.pdf> <query> [-p <page>] [--case-sensitive] [--password <pw>]"
+        );
+        process::exit(1);
+    }
+
+    let pdf_path = &args[0];
+    let query = &args[1];
+    let mut page_num: Option<usize> = None;
+    let mut case_sensitive = false;
+
+    let mut i = 2;
+    while i < args.len() {
+        match args[i].as_str() {
+            "-p" => {
+                i += 1;
+                page_num = Some(
+                    args.get(i)
+                        .and_then(|s| s.parse().ok())
+                        .filter(|&page: &usize| page > 0)
+                        .unwrap_or_else(|| {
+                            eprintln!("-p requires a positive page number");
+                            process::exit(2);
+                        }),
+                );
+            }
+            "--case-sensitive" => case_sensitive = true,
+            _ => {}
+        }
+        i += 1;
+    }
+
+    let doc = open_document(pdf_path, password.as_deref())?;
+    let (first_page, end_page) = match page_num {
+        Some(p) => {
+            let page_index = p - 1;
+            let _ = doc.page(page_index)?;
+            (page_index, page_index + 1)
+        }
+        None => (0, doc.page_count()),
+    };
+
+    // ICC transforms are per-document; share the cache across pages.
+    let mut icc_cache = zpdf::IccCache::new();
+    let mut total = 0usize;
+
+    for pi in first_page..end_page {
+        let page = doc.page(pi)?;
+        let mut font_cache = doc.load_page_fonts(&page);
+        let content_bytes = doc.page_content_bytes(&page)?;
+
+        let mut spans: Vec<zpdf::TextSpan> = Vec::new();
+        {
+            let interpreter = zpdf::ContentInterpreter::new(page.effective_box())
+                .with_fonts(&mut font_cache)
+                .with_document(doc.file(), &page.resources)
+                .with_colors(&mut icc_cache)
+                .with_text_sink(&mut spans)
+                .with_operand_stack_limit(doc.file().limits().max_operand_stack_depth as usize);
+            let _ = interpreter.interpret(&content_bytes);
+        }
+
+        for hit in zpdf::search_spans(&spans, query, case_sensitive) {
+            let r = hit.bounds();
+            println!(
+                "p.{} [{:.1},{:.1} {:.1},{:.1}]  {}",
+                pi + 1,
+                r.x0,
+                r.y0,
+                r.x1,
+                r.y1,
+                hit.line.trim()
+            );
+            total += 1;
+        }
+    }
+
+    if total == 0 {
+        eprintln!("No matches for {query:?}.");
+    } else {
+        eprintln!("{total} match(es).");
+    }
     Ok(())
 }
 
@@ -1096,7 +1278,14 @@ fn cmd_tables(args: &[String]) -> zpdf::Result<()> {
         match args[i].as_str() {
             "-p" => {
                 i += 1;
-                page_num = args.get(i).and_then(|s| s.parse().ok()).unwrap_or(1);
+                page_num = args
+                    .get(i)
+                    .and_then(|s| s.parse().ok())
+                    .filter(|&page| page > 0)
+                    .unwrap_or_else(|| {
+                        eprintln!("-p requires a positive page number");
+                        process::exit(2);
+                    });
             }
             "--all" => all = true,
             "--csv" => csv = true,
@@ -1106,20 +1295,21 @@ fn cmd_tables(args: &[String]) -> zpdf::Result<()> {
     }
 
     let doc = open_document(pdf_path, password.as_deref())?;
-    let page_indices: Vec<usize> = if all {
-        (0..doc.page_count()).collect()
+    let (first_page, end_page) = if all {
+        (0, doc.page_count())
     } else {
-        vec![page_num.saturating_sub(1)]
+        let page_index = page_num - 1;
+        let _ = doc.page(page_index)?;
+        (page_index, page_index + 1)
     };
 
     // ICC transforms are per-document; share the cache across pages.
     let mut icc_cache = zpdf::IccCache::new();
 
-    for &pi in &page_indices {
+    for pi in first_page..end_page {
         let page = doc.page(pi)?;
         let mut font_cache = doc.load_page_fonts(&page);
         let content_bytes = doc.page_content_bytes(&page)?;
-        let mut image_cache = zpdf::ImageCache::new();
 
         let mut spans: Vec<zpdf::TextSpan> = Vec::new();
         let mut rules: Vec<zpdf::RuleLine> = Vec::new();
@@ -1127,7 +1317,6 @@ fn cmd_tables(args: &[String]) -> zpdf::Result<()> {
             let interpreter = zpdf::ContentInterpreter::new(page.effective_box())
                 .with_fonts(&mut font_cache)
                 .with_document(doc.file(), &page.resources)
-                .with_images(&mut image_cache)
                 .with_colors(&mut icc_cache)
                 .with_text_sink(&mut spans)
                 .with_rule_sink(&mut rules)
@@ -1172,7 +1361,14 @@ fn cmd_render(args: &[String]) -> zpdf::Result<()> {
         match args[i].as_str() {
             "-p" => {
                 i += 1;
-                page_num = args.get(i).and_then(|s| s.parse().ok()).unwrap_or(1);
+                page_num = args
+                    .get(i)
+                    .and_then(|s| s.parse().ok())
+                    .filter(|&page| page > 0)
+                    .unwrap_or_else(|| {
+                        eprintln!("-p requires a positive page number");
+                        process::exit(2);
+                    });
             }
             "-o" => {
                 i += 1;
@@ -1182,7 +1378,10 @@ fn cmd_render(args: &[String]) -> zpdf::Result<()> {
             }
             "--dpi" => {
                 i += 1;
-                dpi = args.get(i).and_then(|s| s.parse().ok()).unwrap_or(150.0);
+                dpi = args.get(i).and_then(|s| s.parse().ok()).unwrap_or_else(|| {
+                    eprintln!("--dpi requires a number");
+                    process::exit(2);
+                });
             }
             "--backend" => {
                 i += 1;
@@ -1198,6 +1397,11 @@ fn cmd_render(args: &[String]) -> zpdf::Result<()> {
             _ => {}
         }
         i += 1;
+    }
+
+    if !dpi.is_finite() || dpi <= 0.0 {
+        eprintln!("--dpi must be a finite number greater than zero");
+        process::exit(2);
     }
 
     let doc = open_document(pdf_path, password.as_deref())?;
@@ -1307,6 +1511,7 @@ fn cmd_render(args: &[String]) -> zpdf::Result<()> {
         #[cfg(feature = "cpu")]
         "cpu" => {
             let mut renderer = zpdf::cpu::CpuRenderer::new()
+                .with_limits(doc.file().limits())
                 .with_fonts(&font_cache)
                 .with_images(&image_cache);
             let start = std::time::Instant::now();
@@ -1331,8 +1536,10 @@ fn cmd_render(args: &[String]) -> zpdf::Result<()> {
         #[cfg(feature = "gpu")]
         "wgpu" => {
             let mut renderer = zpdf::gpu::WgpuRenderer::new()
+                .with_limits(doc.file().limits())
                 .with_fonts(&font_cache)
-                .with_images(&image_cache);
+                .with_images(&image_cache)
+                .with_gpu_timing(stats);
             let start = std::time::Instant::now();
             let rendered = renderer
                 .render_display_list(&display_list, scale)
@@ -1343,7 +1550,7 @@ fn cmd_render(args: &[String]) -> zpdf::Result<()> {
                 rendered.width, rendered.height
             );
             if stats {
-                print!("  Stats: cpu wall {:.2}ms", wall.as_secs_f64() * 1000.0);
+                print!("  Stats: wall {:.2}ms", wall.as_secs_f64() * 1000.0);
                 match renderer.last_gpu_time_ns() {
                     Some(ns) => println!(", gpu pass {:.2}ms", ns as f64 / 1_000_000.0),
                     None => {
@@ -1372,9 +1579,16 @@ fn cmd_render(args: &[String]) -> zpdf::Result<()> {
 /// Save a tight RGBA8 buffer (top-left origin, `len == w*h*4`) as a PNG. Shared by
 /// both render backends so output goes through a single encoder path.
 fn save_rgba(path: &str, w: u32, h: u32, data: &[u8]) -> zpdf::Result<()> {
-    let img = image::RgbaImage::from_raw(w, h, data.to_vec())
-        .ok_or_else(|| zpdf::Error::StreamDecode("rgba buffer size mismatch".into()))?;
-    img.save(path)
+    let expected = (w as usize)
+        .checked_mul(h as usize)
+        .and_then(|pixels| pixels.checked_mul(4))
+        .ok_or_else(|| zpdf::Error::StreamDecode("rgba dimensions overflow".into()))?;
+    if data.len() != expected {
+        return Err(zpdf::Error::StreamDecode(
+            "rgba buffer size mismatch".into(),
+        ));
+    }
+    image::save_buffer(path, data, w, h, image::ColorType::Rgba8)
         .map_err(|e| zpdf::Error::StreamDecode(format!("save {path}: {e}")))
 }
 
@@ -1494,9 +1708,8 @@ fn cmd_fill(args: &[String]) -> zpdf::Result<()> {
         process::exit(1);
     }
 
-    let doc = open_document(&input_path, password.as_deref())?;
-    warn_signatures(&doc);
     let mut writer = build_writer(&input_path, password.as_deref())?;
+    warn_signatures(writer.document());
     let mut filler = zpdf_writer::FormFiller::new(&mut writer)?;
     for (name, value) in &sets {
         filler.set(name, value)?;
@@ -1505,6 +1718,573 @@ fn cmd_fill(args: &[String]) -> zpdf::Result<()> {
     write_output(&writer, &out_path)?;
     println!("Filled {} fields → {}", sets.len(), out_path);
     Ok(())
+}
+
+/// Concatenate two or more PDFs: the first file is the base, the pages of
+/// every following file are appended (deep-copied with renumbering).
+fn cmd_merge(args: &[String]) -> zpdf::Result<()> {
+    let mut inputs: Vec<String> = Vec::new();
+    let mut output = None;
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "-o" => {
+                output = args.get(i + 1).cloned();
+                i += 2;
+            }
+            other if !other.starts_with('-') => {
+                inputs.push(other.to_string());
+                i += 1;
+            }
+            _ => i += 1,
+        }
+    }
+
+    if inputs.len() < 2 {
+        eprintln!("Usage: zpdf merge <a.pdf> <b.pdf> [more.pdf ...] -o <out.pdf>");
+        process::exit(1);
+    }
+    let Some(out_path) = output else {
+        eprintln!("-o <out.pdf> required");
+        process::exit(1);
+    };
+    if inputs.contains(&out_path) {
+        eprintln!("Output path must differ from every input");
+        process::exit(1);
+    }
+
+    let mut writer = build_writer(&inputs[0], None)?;
+    warn_signatures(writer.document());
+    let mut total = writer.document().page_count();
+    for path in &inputs[1..] {
+        let data = fs::read(path).map_err(zpdf::Error::Io)?;
+        let file = zpdf::PdfFile::parse(data)?;
+        let appended = writer.append_document(&file)?;
+        total += appended;
+        println!("{path}: {appended} page(s) appended");
+    }
+    write_output(&writer, &out_path)?;
+    println!(
+        "Merged {} file(s), {total} page(s) → {out_path}",
+        inputs.len()
+    );
+    Ok(())
+}
+
+/// Split a PDF into per-range files. With no --pages, writes one file per
+/// page (`<stem>-N.pdf`); with `--pages`, extracts one file with those pages.
+fn cmd_split(args: &[String]) -> zpdf::Result<()> {
+    let (args, password) = extract_password(args);
+    let mut input = None;
+    let mut output: Option<String> = None;
+    let mut pages_spec: Option<String> = None;
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "-o" => {
+                output = args.get(i + 1).cloned();
+                i += 2;
+            }
+            "--pages" => {
+                pages_spec = args.get(i + 1).cloned();
+                i += 2;
+            }
+            other if !other.starts_with('-') => {
+                if input.is_none() {
+                    input = Some(other.to_string());
+                }
+                i += 1;
+            }
+            _ => i += 1,
+        }
+    }
+
+    let Some(input_path) = input else {
+        eprintln!(
+            "Usage: zpdf split <file.pdf> [--pages 1,3-5] [-o <out.pdf|out-dir>] [--password <pw>]"
+        );
+        process::exit(1);
+    };
+
+    let doc = open_document(&input_path, password.as_deref())?;
+    let total = doc.page_count();
+
+    match pages_spec {
+        // One output containing the selected pages.
+        Some(spec) => {
+            let pages = parse_page_list(&spec).unwrap_or_else(|error| {
+                eprintln!("invalid page list: {error}");
+                process::exit(1);
+            });
+            if pages.iter().any(|&p| p >= total) {
+                eprintln!("page out of range (document has {total} pages)");
+                process::exit(1);
+            }
+            let out_path = output.unwrap_or_else(|| derive_split_name(&input_path, None));
+            if out_path == input_path {
+                eprintln!("Output path must differ from input");
+                process::exit(1);
+            }
+            let bytes = zpdf_writer::extract_pages(doc.file(), &pages)?;
+            fs::write(&out_path, bytes).map_err(zpdf::Error::Io)?;
+            println!("{} page(s) → {out_path}", pages.len());
+        }
+        // One output per page: <stem>-<N>.pdf next to the input (or in -o dir).
+        None => {
+            for p in 0..total {
+                let out_path = match &output {
+                    Some(dir) => {
+                        let stem = Path::new(&input_path)
+                            .file_stem()
+                            .map(|s| s.to_string_lossy().to_string())
+                            .unwrap_or_else(|| "page".to_string());
+                        format!("{}/{stem}-{}.pdf", dir.trim_end_matches(['/', '\\']), p + 1)
+                    }
+                    None => derive_split_name(&input_path, Some(p + 1)),
+                };
+                let bytes = zpdf_writer::extract_pages(doc.file(), &[p])?;
+                fs::write(&out_path, bytes).map_err(zpdf::Error::Io)?;
+                println!("page {} → {out_path}", p + 1);
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Rewrite a PDF from its object graph: garbage-collect unreachable objects,
+/// renumber densely, decrypt (when opened with a password) and optionally
+/// compress bare streams.
+fn cmd_optimize(args: &[String]) -> zpdf::Result<()> {
+    let (args, password) = extract_password(args);
+    let mut input = None;
+    let mut output = None;
+    let mut no_compress = false;
+    let mut encrypt_algo: Option<String> = None;
+    let mut user_pw = String::new();
+    let mut owner_pw = String::new();
+    let mut max_image_dim: Option<u32> = None;
+    let mut linearize = false;
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "-o" => {
+                output = args.get(i + 1).cloned();
+                i += 2;
+            }
+            "--no-compress" => {
+                no_compress = true;
+                i += 1;
+            }
+            "--encrypt" => {
+                encrypt_algo = args.get(i + 1).cloned();
+                i += 2;
+            }
+            "--user-password" => {
+                user_pw = args.get(i + 1).cloned().unwrap_or_default();
+                i += 2;
+            }
+            "--owner-password" => {
+                owner_pw = args.get(i + 1).cloned().unwrap_or_default();
+                i += 2;
+            }
+            "--max-image-dim" => {
+                max_image_dim = args.get(i + 1).and_then(|s| s.parse().ok());
+                if max_image_dim.is_none() {
+                    eprintln!("--max-image-dim requires a positive pixel count");
+                    process::exit(1);
+                }
+                i += 2;
+            }
+            "--linearize" => {
+                linearize = true;
+                i += 1;
+            }
+            other if !other.starts_with('-') => {
+                if input.is_none() {
+                    input = Some(other.to_string());
+                }
+                i += 1;
+            }
+            _ => i += 1,
+        }
+    }
+
+    let (Some(input_path), Some(out_path)) = (input, output) else {
+        eprintln!(
+            "Usage: zpdf optimize <file.pdf> -o <out.pdf> [--no-compress] [--password <pw>]\n       \
+             [--max-image-dim N] [--encrypt aes256|rc4 --user-password <pw> --owner-password <pw>]"
+        );
+        process::exit(1);
+    };
+    if out_path == input_path {
+        eprintln!("Output path must differ from input");
+        process::exit(1);
+    }
+
+    let encrypt = match encrypt_algo.as_deref() {
+        None => None,
+        Some("aes256") => Some(zpdf_writer::EncryptionConfig::aes256(&user_pw, &owner_pw)),
+        Some("rc4") => Some(zpdf_writer::EncryptionConfig::rc4_128(&user_pw, &owner_pw)),
+        Some(other) => {
+            eprintln!("Unknown --encrypt algorithm: {other} (use aes256 or rc4)");
+            process::exit(1);
+        }
+    };
+
+    let doc = open_document(&input_path, password.as_deref())?;
+    warn_signatures(&doc);
+    if doc.is_encrypted() && encrypt.is_none() {
+        eprintln!("Note: output will be decrypted (rewrite drops /Encrypt).");
+    }
+    let options = zpdf_writer::RewriteOptions {
+        compress_uncompressed: !no_compress,
+        encrypt,
+        max_image_dimension: max_image_dim,
+    };
+    let bytes = if linearize {
+        if encrypt_algo.is_some() {
+            eprintln!("--linearize cannot be combined with --encrypt");
+            process::exit(1);
+        }
+        zpdf_writer::linearize_pdf(doc.file())?
+    } else {
+        zpdf_writer::rewrite_pdf(doc.file(), &options)?
+    };
+
+    let in_size = fs::metadata(&input_path).map_err(zpdf::Error::Io)?.len();
+    let out_size = bytes.len() as u64;
+    fs::write(&out_path, bytes).map_err(zpdf::Error::Io)?;
+    println!(
+        "{input_path} ({in_size} B) → {out_path} ({out_size} B, {:+.1}%)",
+        (out_size as f64 - in_size as f64) / in_size as f64 * 100.0
+    );
+    Ok(())
+}
+
+/// Author an annotation onto a page: highlight/underline/strikeout/squiggly
+/// (from a rect), note, free text, square, circle or line.
+fn cmd_annotate(args: &[String]) -> zpdf::Result<()> {
+    let (args, password) = extract_password(args);
+    let mut input = None;
+    let mut output = None;
+    let mut page_num: usize = 1;
+    let mut kind: Option<String> = None;
+    let mut rect: Option<zpdf::Rect> = None;
+    let mut at: Option<(f64, f64)> = None;
+    let mut to: Option<(f64, f64)> = None;
+    let mut text: Option<String> = None;
+    let mut color: Option<(f64, f64, f64)> = None;
+    let mut interior: Option<(f64, f64, f64)> = None;
+    let mut width: f64 = 1.0;
+    let mut size: Option<f64> = None;
+    let mut icon: Option<String> = None;
+
+    let usage = || {
+        eprintln!(
+            "Usage: zpdf annotate <file.pdf> -p <page> --kind <highlight|underline|strikeout|squiggly|note|freetext|square|circle|line>\n       [--rect X0,Y0,X1,Y1] [--at X,Y] [--to X,Y] [--text STR] [--color R,G,B] [--interior R,G,B]\n       [--width W] [--size S] [--icon NAME] -o <out.pdf>"
+        );
+        process::exit(1);
+    };
+
+    let parse_nums = |s: &str, n: usize, what: &str| -> Vec<f64> {
+        let vals: Vec<f64> = s.split(',').filter_map(|p| p.trim().parse().ok()).collect();
+        if vals.len() != n {
+            eprintln!("{what} requires {n} comma-separated numbers");
+            process::exit(1);
+        }
+        vals
+    };
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "-p" => {
+                page_num = args
+                    .get(i + 1)
+                    .and_then(|s| s.parse().ok())
+                    .filter(|&p: &usize| p > 0)
+                    .unwrap_or_else(|| {
+                        eprintln!("-p requires a positive page number");
+                        process::exit(2);
+                    });
+                i += 2;
+            }
+            "--kind" => {
+                kind = args.get(i + 1).cloned();
+                i += 2;
+            }
+            "--rect" => {
+                let v = parse_nums(
+                    args.get(i + 1).map(String::as_str).unwrap_or(""),
+                    4,
+                    "--rect",
+                );
+                rect = Some(zpdf::Rect::new(v[0], v[1], v[2], v[3]));
+                i += 2;
+            }
+            "--at" => {
+                let v = parse_nums(args.get(i + 1).map(String::as_str).unwrap_or(""), 2, "--at");
+                at = Some((v[0], v[1]));
+                i += 2;
+            }
+            "--to" => {
+                let v = parse_nums(args.get(i + 1).map(String::as_str).unwrap_or(""), 2, "--to");
+                to = Some((v[0], v[1]));
+                i += 2;
+            }
+            "--text" => {
+                text = args.get(i + 1).cloned();
+                i += 2;
+            }
+            "--color" => {
+                let v = parse_nums(
+                    args.get(i + 1).map(String::as_str).unwrap_or(""),
+                    3,
+                    "--color",
+                );
+                color = Some((v[0], v[1], v[2]));
+                i += 2;
+            }
+            "--interior" => {
+                let v = parse_nums(
+                    args.get(i + 1).map(String::as_str).unwrap_or(""),
+                    3,
+                    "--interior",
+                );
+                interior = Some((v[0], v[1], v[2]));
+                i += 2;
+            }
+            "--width" => {
+                width = args.get(i + 1).and_then(|s| s.parse().ok()).unwrap_or(1.0);
+                i += 2;
+            }
+            "--size" => {
+                size = args.get(i + 1).and_then(|s| s.parse().ok());
+                i += 2;
+            }
+            "--icon" => {
+                icon = args.get(i + 1).cloned();
+                i += 2;
+            }
+            "-o" => {
+                output = args.get(i + 1).cloned();
+                i += 2;
+            }
+            other if !other.starts_with('-') => {
+                if input.is_none() {
+                    input = Some(other.to_string());
+                }
+                i += 1;
+            }
+            _ => i += 1,
+        }
+    }
+
+    let (Some(input_path), Some(out_path), Some(kind)) = (input, output, kind) else {
+        usage();
+        unreachable!()
+    };
+    if out_path == input_path {
+        eprintln!("Output path must differ from input");
+        process::exit(1);
+    }
+
+    let markup = |mk: zpdf::MarkupKind| -> zpdf::AnnotationSpec {
+        let Some(r) = rect else {
+            eprintln!("--rect X0,Y0,X1,Y1 required for text markup");
+            process::exit(1);
+        };
+        zpdf::AnnotationSpec::markup_from_rects(
+            mk,
+            &[r],
+            color.unwrap_or((1.0, 1.0, 0.0)),
+            text.clone(),
+        )
+    };
+
+    let spec = match kind.as_str() {
+        "highlight" => markup(zpdf::MarkupKind::Highlight),
+        "underline" => markup(zpdf::MarkupKind::Underline),
+        "strikeout" => markup(zpdf::MarkupKind::StrikeOut),
+        "squiggly" => markup(zpdf::MarkupKind::Squiggly),
+        "note" => {
+            let Some((x, y)) = at else {
+                eprintln!("--at X,Y required for note");
+                process::exit(1);
+            };
+            zpdf::AnnotationSpec::Note {
+                x,
+                y,
+                contents: text.clone().unwrap_or_default(),
+                color,
+                icon: icon.clone(),
+            }
+        }
+        "freetext" => {
+            let Some(r) = rect else {
+                eprintln!("--rect X0,Y0,X1,Y1 required for freetext");
+                process::exit(1);
+            };
+            zpdf::AnnotationSpec::FreeText {
+                rect: r,
+                contents: text.clone().unwrap_or_default(),
+                size,
+                color,
+            }
+        }
+        "square" | "circle" => {
+            let Some(r) = rect else {
+                eprintln!("--rect X0,Y0,X1,Y1 required for square/circle");
+                process::exit(1);
+            };
+            let c = color.unwrap_or((1.0, 0.0, 0.0));
+            if kind == "square" {
+                zpdf::AnnotationSpec::Square {
+                    rect: r,
+                    color: c,
+                    interior,
+                    width,
+                }
+            } else {
+                zpdf::AnnotationSpec::Circle {
+                    rect: r,
+                    color: c,
+                    interior,
+                    width,
+                }
+            }
+        }
+        "line" => {
+            let (Some((x1, y1)), Some((x2, y2))) = (at, to) else {
+                eprintln!("--at X,Y and --to X,Y required for line");
+                process::exit(1);
+            };
+            zpdf::AnnotationSpec::Line {
+                x1,
+                y1,
+                x2,
+                y2,
+                color: color.unwrap_or((1.0, 0.0, 0.0)),
+                width,
+            }
+        }
+        other => {
+            eprintln!("Unknown annotation kind: {other}");
+            process::exit(1);
+        }
+    };
+
+    let mut writer = build_writer(&input_path, password.as_deref())?;
+    warn_signatures(writer.document());
+    writer.add_annotation(page_num - 1, &spec)?;
+    write_output(&writer, &out_path)?;
+    println!("{kind} annotation on page {page_num} → {out_path}");
+    Ok(())
+}
+
+/// Digitally sign a PDF with a PKCS#8 private key (RSA or ECDSA P-256) and
+/// its DER certificate, producing an incremental signed revision.
+fn cmd_sign(args: &[String]) -> zpdf::Result<()> {
+    let (args, password) = extract_password(args);
+    let mut input = None;
+    let mut output = None;
+    let mut key_path: Option<String> = None;
+    let mut cert_path: Option<String> = None;
+    let mut name: Option<String> = None;
+    let mut reason: Option<String> = None;
+    let mut location: Option<String> = None;
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--key" => {
+                key_path = args.get(i + 1).cloned();
+                i += 2;
+            }
+            "--cert" => {
+                cert_path = args.get(i + 1).cloned();
+                i += 2;
+            }
+            "--name" => {
+                name = args.get(i + 1).cloned();
+                i += 2;
+            }
+            "--reason" => {
+                reason = args.get(i + 1).cloned();
+                i += 2;
+            }
+            "--location" => {
+                location = args.get(i + 1).cloned();
+                i += 2;
+            }
+            "-o" => {
+                output = args.get(i + 1).cloned();
+                i += 2;
+            }
+            other if !other.starts_with('-') => {
+                if input.is_none() {
+                    input = Some(other.to_string());
+                }
+                i += 1;
+            }
+            _ => i += 1,
+        }
+    }
+
+    let (Some(input_path), Some(out_path), Some(key_path), Some(cert_path)) =
+        (input, output, key_path, cert_path)
+    else {
+        eprintln!(
+            "Usage: zpdf sign <file.pdf> --key <key.p8.der> --cert <cert.der> [--name S] [--reason S] [--location S] -o <out.pdf>\n  key: PKCS#8 DER (RSA or ECDSA P-256); cert: X.509 DER with the matching public key"
+        );
+        process::exit(1);
+    };
+    if out_path == input_path {
+        eprintln!("Output path must differ from input");
+        process::exit(1);
+    }
+
+    let key_der = fs::read(&key_path).map_err(zpdf::Error::Io)?;
+    let cert_der = fs::read(&cert_path).map_err(zpdf::Error::Io)?;
+    let key = zpdf_writer::SigningKey::from_pkcs8_der(&key_der)
+        .or_else(|_| zpdf_writer::SigningKey::rsa_from_pkcs1_der(&key_der))?;
+
+    let writer = build_writer(&input_path, password.as_deref())?;
+    let signed = writer.sign(
+        &cert_der,
+        &key,
+        &zpdf_writer::SignatureOptions {
+            name,
+            reason,
+            location,
+            ..Default::default()
+        },
+    )?;
+    fs::write(&out_path, signed).map_err(zpdf::Error::Io)?;
+    println!("Signed → {out_path}");
+    println!("Note: certificate chain trust is not established by zpdf; viewers will show the signer as untrusted unless the certificate is in their trust store.");
+    Ok(())
+}
+
+/// `input.pdf` → `input-split.pdf` or `input-3.pdf` for a page number.
+fn derive_split_name(input: &str, page: Option<usize>) -> String {
+    let path = Path::new(input);
+    let stem = path
+        .file_stem()
+        .map(|s| s.to_string_lossy().to_string())
+        .unwrap_or_else(|| "out".to_string());
+    let dir = path.parent().map(|p| p.to_string_lossy().to_string());
+    let name = match page {
+        Some(n) => format!("{stem}-{n}.pdf"),
+        None => format!("{stem}-split.pdf"),
+    };
+    match dir.as_deref() {
+        Some("") | None => name,
+        Some(d) => format!("{d}/{name}"),
+    }
 }
 
 fn cmd_pages(args: &[String]) -> zpdf::Result<()> {
@@ -1520,12 +2300,19 @@ fn cmd_pages(args: &[String]) -> zpdf::Result<()> {
         match args[i].as_str() {
             "--rotate" => {
                 if let Some(spec) = args.get(i + 1) {
-                    let parts: Vec<&str> = spec.split(':').collect();
-                    if parts.len() == 2 {
-                        let pages = parse_page_list(parts[0]);
-                        let deg: i32 = parts[1].parse().unwrap_or(0);
-                        rotates.push((pages, deg));
-                    }
+                    let (page_spec, degree_spec) = spec.split_once(':').unwrap_or_else(|| {
+                        eprintln!("--rotate requires PAGES:DEG");
+                        process::exit(1);
+                    });
+                    let pages = parse_page_list(page_spec).unwrap_or_else(|error| {
+                        eprintln!("invalid page list: {error}");
+                        process::exit(1);
+                    });
+                    let deg: i32 = degree_spec.parse().unwrap_or_else(|_| {
+                        eprintln!("invalid rotation: {degree_spec}");
+                        process::exit(1);
+                    });
+                    rotates.push((pages, deg));
                     i += 2;
                 } else {
                     eprintln!("--rotate requires PAGES:DEG");
@@ -1534,7 +2321,10 @@ fn cmd_pages(args: &[String]) -> zpdf::Result<()> {
             }
             "--delete" => {
                 if let Some(list) = args.get(i + 1) {
-                    deletes.extend(parse_page_list(list));
+                    deletes.extend(parse_page_list(list).unwrap_or_else(|error| {
+                        eprintln!("invalid page list: {error}");
+                        process::exit(1);
+                    }));
                     i += 2;
                 } else {
                     eprintln!("--delete requires a page list");
@@ -1543,7 +2333,10 @@ fn cmd_pages(args: &[String]) -> zpdf::Result<()> {
             }
             "--order" => {
                 if let Some(list) = args.get(i + 1) {
-                    order = Some(parse_page_list(list));
+                    order = Some(parse_page_list(list).unwrap_or_else(|error| {
+                        eprintln!("invalid page list: {error}");
+                        process::exit(1);
+                    }));
                     i += 2;
                 } else {
                     eprintln!("--order requires a page list");
@@ -1583,9 +2376,8 @@ fn cmd_pages(args: &[String]) -> zpdf::Result<()> {
         process::exit(1);
     }
 
-    let doc = open_document(&input_path, password.as_deref())?;
-    warn_signatures(&doc);
     let mut writer = build_writer(&input_path, password.as_deref())?;
+    warn_signatures(writer.document());
     for (pages, deg) in &rotates {
         for &idx in pages {
             writer.rotate_page(idx, *deg)?;
@@ -1667,12 +2459,167 @@ fn cmd_set_meta(args: &[String]) -> zpdf::Result<()> {
         process::exit(1);
     }
 
-    let doc = open_document(&input_path, password.as_deref())?;
-    warn_signatures(&doc);
     let mut writer = build_writer(&input_path, password.as_deref())?;
+    warn_signatures(writer.document());
     writer.set_info(&update)?;
     write_output(&writer, &out_path)?;
     println!("Metadata updated → {}", out_path);
+    Ok(())
+}
+
+/// Redact one or more regions of a page: remove intersecting text/image/path
+/// content from the content stream, drop overlapping annotations, and draw an
+/// opaque box (unless --no-fill).
+fn cmd_redact(args: &[String]) -> zpdf::Result<()> {
+    let (args, password) = extract_password(args);
+    let mut input = None;
+    let mut output = None;
+    let mut page_num: usize = 1;
+    let mut rects: Vec<zpdf::Rect> = Vec::new();
+    let mut fill: Option<(f64, f64, f64)> = Some((0.0, 0.0, 0.0));
+
+    let parse_nums = |s: &str, n: usize, what: &str| -> Vec<f64> {
+        let vals: Vec<f64> = s.split(',').filter_map(|p| p.trim().parse().ok()).collect();
+        if vals.len() != n {
+            eprintln!("{what} requires {n} comma-separated numbers");
+            process::exit(1);
+        }
+        vals
+    };
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "-o" => {
+                output = args.get(i + 1).cloned();
+                i += 2;
+            }
+            "-p" => {
+                page_num = args.get(i + 1).and_then(|s| s.parse().ok()).unwrap_or(1);
+                i += 2;
+            }
+            "--rect" => {
+                let v = parse_nums(
+                    args.get(i + 1).map(String::as_str).unwrap_or(""),
+                    4,
+                    "--rect",
+                );
+                rects.push(zpdf::Rect::new(v[0], v[1], v[2], v[3]));
+                i += 2;
+            }
+            "--fill" => {
+                let v = parse_nums(
+                    args.get(i + 1).map(String::as_str).unwrap_or(""),
+                    3,
+                    "--fill",
+                );
+                fill = Some((v[0], v[1], v[2]));
+                i += 2;
+            }
+            "--no-fill" => {
+                fill = None;
+                i += 1;
+            }
+            other if !other.starts_with('-') => {
+                if input.is_none() {
+                    input = Some(other.to_string());
+                }
+                i += 1;
+            }
+            _ => i += 1,
+        }
+    }
+
+    let (Some(input_path), Some(out_path)) = (input, output) else {
+        eprintln!(
+            "Usage: zpdf redact <file.pdf> -p <page> --rect X0,Y0,X1,Y1 [--rect ...]\n       \
+             [--fill R,G,B | --no-fill] [--password <pw>] -o <out.pdf>"
+        );
+        process::exit(1);
+    };
+    if rects.is_empty() {
+        eprintln!("At least one --rect X0,Y0,X1,Y1 is required");
+        process::exit(1);
+    }
+    if out_path == input_path {
+        eprintln!("Output path must differ from input");
+        process::exit(1);
+    }
+
+    let bytes = fs::read(&input_path).map_err(zpdf::Error::Io)?;
+    let mut writer = match password.as_deref() {
+        Some(pw) => zpdf_writer::IncrementalWriter::new_with_password(bytes, pw.as_bytes())?,
+        None => zpdf_writer::IncrementalWriter::new(bytes)?,
+    };
+    writer.redact_page(
+        page_num.saturating_sub(1),
+        &rects,
+        &zpdf_writer::RedactOptions { fill },
+    )?;
+    let mut out = std::io::Cursor::new(Vec::new());
+    writer.write(&mut out).map_err(zpdf::Error::Io)?;
+    fs::write(&out_path, out.into_inner()).map_err(zpdf::Error::Io)?;
+    println!(
+        "{} region(s) redacted on page {page_num} → {out_path}",
+        rects.len()
+    );
+    Ok(())
+}
+
+/// Validate a document against a PDF/A profile (best-effort rule engine).
+fn cmd_validate(args: &[String]) -> zpdf::Result<()> {
+    let (args, password) = extract_password(args);
+    let mut input: Option<&str> = None;
+    let mut profile = zpdf::pdfa::Profile::A2b;
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--profile" => {
+                profile = match args.get(i + 1).map(String::as_str) {
+                    Some("pdfa-1b") | Some("a-1b") | Some("1b") => zpdf::pdfa::Profile::A1b,
+                    Some("pdfa-2b") | Some("a-2b") | Some("2b") => zpdf::pdfa::Profile::A2b,
+                    other => {
+                        eprintln!(
+                            "Unknown profile {:?} (use pdfa-1b or pdfa-2b)",
+                            other.unwrap_or("")
+                        );
+                        process::exit(1);
+                    }
+                };
+                i += 2;
+            }
+            other if !other.starts_with('-') => {
+                if input.is_none() {
+                    input = Some(other);
+                }
+                i += 1;
+            }
+            _ => i += 1,
+        }
+    }
+    let Some(input) = input else {
+        eprintln!("Usage: zpdf validate <file.pdf> [--profile pdfa-1b|pdfa-2b] [--password <pw>]");
+        process::exit(1);
+    };
+
+    let doc = open_document(input, password.as_deref())?;
+    let report = zpdf::pdfa::validate(doc.file(), profile);
+
+    println!("Profile: {}", report.profile.as_str());
+    match &report.claimed {
+        Some((part, conf)) => println!("Claimed: PDF/A-{part}{}", conf.to_lowercase()),
+        None => println!("Claimed: (no PDF/A identification in XMP)"),
+    }
+    if report.conforms() {
+        println!("Result: PASS — no violations found");
+    } else {
+        println!("Result: FAIL — {} violation(s)", report.violations.len());
+        for v in &report.violations {
+            println!("  [{}] {}", v.rule, v.message);
+        }
+        process::exit(3);
+    }
     Ok(())
 }
 
@@ -1691,8 +2638,12 @@ fn cmd_stamp(args: &[String]) -> zpdf::Result<()> {
     while i < args.len() {
         match args[i].as_str() {
             "-p" => {
-                if let Some(val) = args.get(i + 1).and_then(|s| s.parse::<usize>().ok()) {
-                    page = Some(val - 1); // 1-based → 0-based
+                if let Some(val) = args
+                    .get(i + 1)
+                    .and_then(|s| s.parse::<usize>().ok())
+                    .and_then(|value| value.checked_sub(1))
+                {
+                    page = Some(val); // 1-based → 0-based
                     i += 2;
                 } else {
                     eprintln!("-p requires a page number");
@@ -1809,9 +2760,8 @@ fn cmd_stamp(args: &[String]) -> zpdf::Result<()> {
         process::exit(1);
     };
 
-    let doc = open_document(&input_path, password.as_deref())?;
-    warn_signatures(&doc);
     let mut writer = build_writer(&input_path, password.as_deref())?;
+    warn_signatures(writer.document());
     writer.stamp_page(page_idx, &items)?;
     write_output(&writer, &out_path)?;
     println!(
@@ -1824,26 +2774,345 @@ fn cmd_stamp(args: &[String]) -> zpdf::Result<()> {
 }
 
 /// Parse "1,3-5,8" into 0-based indices [0,2,3,4,7]. "all" is not supported.
-fn parse_page_list(s: &str) -> Vec<usize> {
+pub(crate) fn parse_page_list(s: &str) -> std::result::Result<Vec<usize>, String> {
+    const MAX_SELECTED_PAGES: usize = 1_000_000;
     let mut result = Vec::new();
-    for part in s.split(',') {
-        if let Some(pos) = part.find('-') {
-            let (start, end) = part.split_at(pos);
-            let a: usize = start.parse::<usize>().unwrap_or(1).saturating_sub(1);
-            let b: usize = end[1..].parse::<usize>().unwrap_or(1).saturating_sub(1);
-            for i in a..=b {
-                result.push(i);
+    for raw_part in s.split(',') {
+        let part = raw_part.trim();
+        if part.is_empty() {
+            return Err("empty page number".to_string());
+        }
+        if let Some((start, end)) = part.split_once('-') {
+            let start = start
+                .parse::<usize>()
+                .map_err(|_| format!("invalid page number: {start}"))?;
+            let end = end
+                .parse::<usize>()
+                .map_err(|_| format!("invalid page number: {end}"))?;
+            if start == 0 || end == 0 {
+                return Err("page numbers are 1-based".to_string());
             }
-        } else if let Ok(n) = part.parse::<usize>() {
-            result.push(n.saturating_sub(1));
+            if end < start {
+                return Err(format!("reversed page range: {part}"));
+            }
+            let count = end
+                .checked_sub(start)
+                .and_then(|span| span.checked_add(1))
+                .ok_or_else(|| format!("page range is too large: {part}"))?;
+            if count > MAX_SELECTED_PAGES.saturating_sub(result.len()) {
+                return Err(format!(
+                    "page list exceeds the {MAX_SELECTED_PAGES}-page limit"
+                ));
+            }
+            result.extend((start - 1)..=(end - 1));
+        } else {
+            let page = part
+                .parse::<usize>()
+                .map_err(|_| format!("invalid page number: {part}"))?;
+            if page == 0 {
+                return Err("page numbers are 1-based".to_string());
+            }
+            if result.len() == MAX_SELECTED_PAGES {
+                return Err(format!(
+                    "page list exceeds the {MAX_SELECTED_PAGES}-page limit"
+                ));
+            }
+            result.push(page - 1);
         }
     }
-    result
+    Ok(result)
 }
+
+/// Export PDF pages to PowerPoint (.pptx) with editable content.
+fn cmd_export_pptx(args: &[String]) -> zpdf::Result<()> {
+    let (args, password) = extract_password(args);
+    if args.is_empty() {
+        eprintln!("Usage: zpdf export-pptx <file.pdf> [-o <output.pptx>] [-p <page>|--pages <list>|--all] [--password <pw>]");
+        process::exit(1);
+    }
+
+    let pdf_path = &args[0];
+    let mut output: Option<String> = None;
+    let mut pages_spec: Option<String> = None;
+    let mut all = false;
+
+    let mut i = 1;
+    while i < args.len() {
+        match args[i].as_str() {
+            "-o" => {
+                output = args.get(i + 1).cloned();
+                i += 2;
+            }
+            "-p" => {
+                pages_spec = args.get(i + 1).map(|s| s.to_string());
+                i += 2;
+            }
+            "--pages" => {
+                pages_spec = args.get(i + 1).cloned();
+                i += 2;
+            }
+            "--all" => {
+                all = true;
+                i += 1;
+            }
+            _ => {
+                i += 1;
+            }
+        }
+    }
+
+    let out_path = output.unwrap_or_else(|| {
+        let base = std::path::Path::new(pdf_path)
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("output");
+        format!("{}.pptx", base)
+    });
+
+    if out_path == *pdf_path {
+        eprintln!("Output path must differ from input");
+        process::exit(1);
+    }
+
+    let doc = open_document(pdf_path, password.as_deref())?;
+    let total_pages = doc.page_count();
+
+    // Determine which pages to export
+    let page_indices: Vec<usize> = if let Some(spec) = pages_spec {
+        parse_page_list(&spec).unwrap_or_else(|error| {
+            eprintln!("invalid page list: {error}");
+            process::exit(1);
+        })
+    } else if all {
+        (0..total_pages).collect()
+    } else {
+        vec![0] // Default: first page
+    };
+
+    // Validate page indices
+    for &idx in &page_indices {
+        if idx >= total_pages {
+            eprintln!(
+                "page {} is out of range; document has {total_pages} pages",
+                idx + 1
+            );
+            process::exit(1);
+        }
+    }
+
+    println!("Exporting {} page(s) to PowerPoint...", page_indices.len());
+
+    // Process each page
+    let mut icc_cache = zpdf::IccCache::new();
+    let mut pptx_slides = Vec::new();
+
+    // Determine slide size from first page
+    let first_page = doc.page(page_indices[0])?;
+    let page_box = first_page.effective_box();
+    let width_pt = page_box.width();
+    let height_pt = page_box.height();
+    let width_emu = ((width_pt / 72.0) * 914400.0) as i64;
+    let height_emu = ((height_pt / 72.0) * 914400.0) as i64;
+
+    for &page_index in &page_indices {
+        let page = doc.page(page_index)?;
+        let page_box = page.effective_box();
+
+        // Load fonts and images for this page
+        let mut font_cache = doc.load_page_fonts(&page);
+        let mut image_cache = zpdf::ImageCache::new();
+
+        // Interpret content stream to display list
+        let content_bytes = doc.page_content_bytes(&page)?;
+        let interpreter = zpdf::ContentInterpreter::new(page_box)
+            .with_page_rotation(page.rotate)
+            .with_fonts(&mut font_cache)
+            .with_document(doc.file(), &page.resources)
+            .with_images(&mut image_cache)
+            .with_colors(&mut icc_cache)
+            .with_operand_stack_limit(doc.file().limits().max_operand_stack_depth as usize);
+
+        let display_list = interpreter.interpret(&content_bytes);
+
+        // Convert display list to PowerPoint slide
+        let options = zpdf_pptx_export::ConversionOptions::default();
+        let slide = zpdf_pptx_export::display_list_to_slide(
+            &display_list,
+            page_index,
+            &font_cache,
+            &image_cache,
+            &options,
+        )?;
+
+        println!(
+            "  Converted page {} ({} elements)",
+            page_index + 1,
+            slide.elements.len()
+        );
+        pptx_slides.push(slide);
+    }
+
+    // Create PowerPoint presentation
+    let presentation = zpdf_pptx_export::PptxPresentation {
+        slides: pptx_slides,
+        width_emu,
+        height_emu,
+    };
+
+    // Write to file
+    let writer = zpdf_pptx_export::PptxWriter::new(presentation);
+    let pptx_bytes = writer.write_to_bytes()?;
+    fs::write(&out_path, pptx_bytes).map_err(zpdf::Error::Io)?;
+
+    println!("Exported {} page(s) → {}", page_indices.len(), out_path);
+    println!(
+        "Note: Complex paths, patterns, and advanced PDF features may not be fully preserved."
+    );
+    Ok(())
+}
+
+fn cmd_export_svg(args: &[String]) -> zpdf::Result<()> {
+    let (args, password) = extract_password(args);
+    if args.is_empty() {
+        eprintln!("Usage: zpdf export-svg <file.pdf> [-o <output.svg>] [-p <page>|--pages <list>|--all] [--no-background] [--password <pw>]");
+        eprintln!("  Exports each selected page as a standalone SVG. With multiple pages,");
+        eprintln!("  output files are numbered <name>-p<N>.svg.");
+        process::exit(1);
+    }
+
+    let pdf_path = &args[0];
+    let mut output: Option<String> = None;
+    let mut pages_spec: Option<String> = None;
+    let mut all = false;
+    let mut background = true;
+
+    let mut i = 1;
+    while i < args.len() {
+        match args[i].as_str() {
+            "-o" => {
+                output = args.get(i + 1).cloned();
+                i += 2;
+            }
+            "-p" | "--pages" => {
+                pages_spec = args.get(i + 1).cloned();
+                i += 2;
+            }
+            "--all" => {
+                all = true;
+                i += 1;
+            }
+            "--no-background" => {
+                background = false;
+                i += 1;
+            }
+            other => {
+                eprintln!("Unknown flag: {other}");
+                process::exit(1);
+            }
+        }
+    }
+
+    let doc = open_document(pdf_path, password.as_deref())?;
+    let total_pages = doc.page_count();
+
+    let page_indices: Vec<usize> = if let Some(spec) = pages_spec {
+        parse_page_list(&spec).unwrap_or_else(|error| {
+            eprintln!("invalid page list: {error}");
+            process::exit(1);
+        })
+    } else if all {
+        (0..total_pages).collect()
+    } else {
+        vec![0]
+    };
+    for &idx in &page_indices {
+        if idx >= total_pages {
+            eprintln!(
+                "page {} is out of range; document has {total_pages} pages",
+                idx + 1
+            );
+            process::exit(1);
+        }
+    }
+
+    // Single page → one file (default `<stem>.svg`); multiple pages → numbered
+    // `<base>-p<N>.svg`, where `<base>` is `-o` minus its `.svg` extension.
+    let stem = Path::new(pdf_path)
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("output")
+        .to_string();
+    let single_out = output.clone().unwrap_or_else(|| format!("{stem}.svg"));
+    let multi_base = output
+        .as_deref()
+        .map(|o| o.strip_suffix(".svg").unwrap_or(o).to_string())
+        .unwrap_or(stem);
+
+    let options = zpdf_svg_export::SvgOptions {
+        background: background.then(zpdf::display_list::Color::white),
+        ..Default::default()
+    };
+
+    let mut icc_cache = zpdf::IccCache::new();
+    for &page_index in &page_indices {
+        let page = doc.page(page_index)?;
+        let page_box = page.effective_box();
+
+        let mut font_cache = doc.load_page_fonts(&page);
+        let mut image_cache = zpdf::ImageCache::new();
+
+        let content_bytes = doc.page_content_bytes(&page)?;
+        let interpreter = zpdf::ContentInterpreter::new(page_box)
+            .with_page_rotation(page.rotate)
+            .with_fonts(&mut font_cache)
+            .with_document(doc.file(), &page.resources)
+            .with_images(&mut image_cache)
+            .with_colors(&mut icc_cache)
+            .with_operand_stack_limit(doc.file().limits().max_operand_stack_depth as usize);
+        let display_list = interpreter.interpret(&content_bytes);
+
+        let svg = zpdf_svg_export::display_list_to_svg(
+            &display_list,
+            &font_cache,
+            &image_cache,
+            &options,
+        );
+
+        let out_path = if page_indices.len() == 1 {
+            single_out.clone()
+        } else {
+            format!("{multi_base}-p{}.svg", page_index + 1)
+        };
+        if out_path == *pdf_path {
+            eprintln!("Output path must differ from input");
+            process::exit(1);
+        }
+        fs::write(&out_path, &svg).map_err(zpdf::Error::Io)?;
+        println!(
+            "  Page {} → {} ({} bytes)",
+            page_index + 1,
+            out_path,
+            svg.len()
+        );
+    }
+
+    println!("Exported {} page(s) as SVG", page_indices.len());
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{collect_attachments, create_unique, sanitize_filename};
+    use super::{collect_attachments, create_unique, parse_page_list, sanitize_filename};
     use std::io::Write;
+
+    #[test]
+    fn page_list_parsing_is_checked_and_bounded() {
+        assert_eq!(parse_page_list("1,3-5,8").unwrap(), vec![0, 2, 3, 4, 7]);
+        assert!(parse_page_list("0").is_err());
+        assert!(parse_page_list("5-3").is_err());
+        assert!(parse_page_list("1-1000001").is_err());
+        assert!(parse_page_list("x").is_err());
+    }
 
     #[test]
     fn sanitize_strips_traversal_and_absolute_paths() {

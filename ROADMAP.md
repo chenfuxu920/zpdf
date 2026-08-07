@@ -392,6 +392,11 @@ cargo run -p zpdf-render-wgpu --example viewer -- <file.pdf>   # 交互浏览器
 
 - [X] 结构化文本提取（坐标、大小：TextSpan）
 - [X] 阅读顺序启发式（递归 XY-cut：列检测 + 整行重组）
+- [X] PDF 转 TXT/Markdown/HTML：facade `convert_pdf` 提供 `TextOnly`（不创建图像缓存，
+  静默丢弃非文本内容）与 `Rich`（文本 + 文档/页面元数据 + 去重 RGBA 图像及放置位置）
+  两种模式；CLI `zpdf convert` 支持 `--format txt|md|html`、页码列表、`--struct`、
+  密码和 Markdown/HTML PNG assets 目录。HTML 输出包含 UTF-8 转义、响应式样式、页面
+  区块和元数据表；图像解码/写入失败仅丢弃该图，不中断文本输出
 - [X] 表格检测（`zpdf-content/src/tables.rs`，基于对齐的白空隙网格法）：按基线聚行 →
   按大间距切带 → 带内用扫描线找"白空隙"竖列分隔（列分隔须在带内绝大多数行保持空白，
   max_cross=floor((1−0.85)·行数)）→ 列分隔中点定列、行基线中点定行 → 按 x 中心分桶建格。
@@ -652,6 +657,58 @@ cargo run -p zpdf-render-wgpu --example viewer -- <file.pdf>   # 交互浏览器
   - 健壮性：ParseLimits 复用（流大小/递归深度上限），表单字段树遍历防循环，
     JPEG 解析拒绝恶意标记长度，xref 序列化边界检查
 - [X] **纯 Rust 零新运行时依赖**（复用 `flate2`/`tracing`，仅新增 `zpdf-writer` crate）
+
+---
+
+## P5 — 写入工具链（2026-07 完成）
+
+### P5.1 — 从零创建 PDF（`DocumentBuilder`，`builder.rs`）
+- [X] 任意尺寸页面、标准 14 字体文本、内嵌 TrueType 文本（WinAnsi 编码，
+  `embed_font`/`add_text_embedded`）、JPEG/RGB/RGBA 图像（alpha → `/SMask`）、
+  矢量路径（`PathSegment`/`PathStyle`）
+- [X] 构建时自动**字体子集化**（`subset.rs` sparse-glyf：清空未用轮廓、保留
+  度量与 cmap，复合字形闭包，强制 long loca；Arial 演示 549KB → 135KB）
+
+### P5.2 — 保存时加密 + 加密文档编辑（`encrypt.rs`）
+- [X] `RewriteOptions::encrypt`：AES-256 R6（算法 8/9 + 2.B 强化哈希、`/Perms`）
+  与 RC4-128 R3，`Permissions` 权限位；CLI `optimize --encrypt aes256|rc4`
+- [X] `IncrementalWriter::new_with_password` 增量更新加密文档（新对象用文档
+  密钥加密，trailer 延续 `/Encrypt`）；parser `Decryptor` 增加加密方向
+
+### P5.3 — 真实脱敏（`redact.rs`）
+- [X] 令牌级内容流过滤：按范围删除文本显示、图像绘制（`Do`/内联），路径绘制
+  降级为 `n`；删除重叠注释；可选填充遮盖框；CLI `zpdf redact`
+
+### P5.4 — 注释外观烘焙
+- [X] `add_annotation` 生成 `/AP /N` Form XObject（复用双后端共享的
+  `annot_appearance` 合成器），严格查看器可见
+
+### P5.5 — 完整文档合并（`append_document`）
+- [X] 书签（大纲兄弟链拼接 + 重新挂父）、AcroForm 字段（`/T` 冲突改名 `_2`）、
+  `/OCProperties`（OCG + 默认 ON/OFF 状态）；CLI `merge` 已启用
+
+### P5.6 — 文本提取质量
+- [X] 断字合并（连字符行尾 + 下行小写才合并）与 RTL 视觉→逻辑序修复
+  （希伯来/阿拉伯文最大连续段反转），内建于 `spans_to_text`
+
+### P5.7 — 优化增强
+- [X] `RewriteOptions::max_image_dimension` 盒式滤波降采样（8-bit Flate/raw
+  Gray/RGB，跳过 predictor/掩膜/DCT）；CLI `--max-image-dim`
+
+### P5.8 — 签名信任链（`zpdf-document/src/trust.rs`）
+- [X] 基于调用方提供锚点（PEM/DER）的 X.509 链构建与验证：逐级 RSA/ECDSA
+  P-256/P-384 签名校验、有效期检查；`Signature.cms_blob` 保留原始 CMS；
+  CLI `signatures --trust roots.pem`；吊销（CRL/OCSP）不在范围内
+
+### P5.9 — 线性化（`linearize.rs`）
+- [X] ISO 32000-1 附录 F "fast web view"：线性化参数字典居首、首页对象前置、
+  两趟定宽偏移回填；CLI `optimize --linearize`
+
+### P5.10 — PDF/A 校验（`zpdf-document/src/pdfa.rs`）
+- [X] PDF/A-1b / 2b 规则引擎：加密、trailer `/ID`、版本上限（A-1）、XMP
+  `pdfaid` 声明、`GTS_PDFA1` 输出意图 + ICC、字体内嵌（含 Type0 后代）、
+  禁用特性（JavaScript/Launch、内嵌文件与透明组 A-1）；
+  CLI `zpdf validate --profile pdfa-1b|pdfa-2b`（FAIL 退出码 3）
 
 ---
 

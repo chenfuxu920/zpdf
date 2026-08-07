@@ -1,7 +1,7 @@
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
-use zpdf_core::{Matrix, ObjectId, PdfDict, PdfObject, Point, Rect};
+use zpdf_core::{Matrix, ObjectId, ParseLimits, PdfDict, PdfObject, Point, Rect};
 use zpdf_display_list::*;
 use zpdf_document::page::ResourceDict;
 use zpdf_font::FontCache;
@@ -25,11 +25,23 @@ pub struct ContentInterpreter<'a> {
     text_active: bool,
     text_matrix: Matrix,
     text_line_matrix: Matrix,
+    /// Page-space accumulator for text clipping (render modes 4–7): every glyph
+    /// shown in the current BT…ET block appends its outline here, and `ET`
+    /// intersects the union into the clip stack (see `apply_text_clip`). `None` =
+    /// no glyph outlines accumulated yet. `text_clip_requested` records that a
+    /// clip render mode was seen at all, even if no drawable glyph produced one.
+    text_clip_accum: Option<Path>,
+    text_clip_requested: bool,
     font_cache: Option<&'a mut FontCache>,
     current_font_id: Option<zpdf_font::FontId>,
     file: Option<&'a PdfFile>,
     resources: Option<&'a ResourceDict>,
     image_cache: Option<&'a mut ImageCache>,
+    max_image_cache_bytes: u64,
+    max_font_cache_bytes: u64,
+    /// Active document/standalone parsing policy used by inline image filters
+    /// and all image pixel allocations.
+    parse_limits: ParseLimits,
     icc_cache: Option<&'a mut zpdf_color::IccCache>,
     /// Default DeviceCMYK colour-management transform from the document's active
     /// output intent (`/OutputIntents` → `/DestOutputProfile`, 4-channel only).
@@ -45,6 +57,7 @@ pub struct ContentInterpreter<'a> {
     /// once instead of per `Do`. Keyed only for stateless images; `/ImageMask`
     /// stencils bake in the current fill colour and are never cached here.
     image_obj_cache: HashMap<ObjectId, zpdf_display_list::ImageId>,
+    rejected_image_objects: HashSet<ObjectId>,
     /// Built shadings (256-entry LUT + parsed functions) cached by object id, so a
     /// shading painted many times (`sh` markers repeated across a map) rebuilds its
     /// LUT only once. Reuse overwrites `to_page` with the current CTM.
@@ -102,7 +115,7 @@ pub struct ContentInterpreter<'a> {
     /// tiling-pattern cell) costs little in operators or emitted commands yet
     /// much in time, so the count budgets above cannot bound it. Sampled at the
     /// loop checkpoints. `None` disables it.
-    deadline: Option<std::time::Instant>,
+    deadline: Option<zpdf_core::time::Instant>,
     /// Latches once `deadline` passes, so the clock is read only occasionally.
     timed_out: bool,
     /// `ops_executed` at the last clock sample (throttles `Instant::now`).
@@ -127,6 +140,13 @@ pub struct ContentInterpreter<'a> {
     cs_cache: RefCell<HashMap<ObjectId, ActiveColorSpace>>,
     /// Maximum operand stack depth (M3 security fix).
     max_operand_stack_depth: usize,
+    /// Maximum retained `q` graphics-state depth.
+    max_graphics_state_depth: usize,
+    /// Maximum BMC/BDC nesting depth.
+    max_marked_content_depth: usize,
+    /// Latches when a structural memory limit is exceeded so every enclosing
+    /// form/pattern loop stops after restoring its local state.
+    resource_limit_hit: bool,
 }
 
 /// State for soft-mask reuse across the tiles of one `paint_tiling_pattern`
@@ -448,6 +468,7 @@ impl Default for GraphicsState {
 
 impl<'a> ContentInterpreter<'a> {
     pub fn new(page_rect: Rect) -> Self {
+        let limits = ParseLimits::default();
         Self {
             state_stack: Vec::new(),
             current: GraphicsState::default(),
@@ -457,14 +478,20 @@ impl<'a> ContentInterpreter<'a> {
             text_active: false,
             text_matrix: Matrix::identity(),
             text_line_matrix: Matrix::identity(),
+            text_clip_accum: None,
+            text_clip_requested: false,
             font_cache: None,
             current_font_id: None,
             file: None,
             resources: None,
             image_cache: None,
+            max_image_cache_bytes: limits.max_image_cache_bytes,
+            max_font_cache_bytes: limits.max_font_cache_bytes,
+            parse_limits: limits,
             icc_cache: None,
             output_intent_cmyk: None,
             image_obj_cache: HashMap::new(),
+            rejected_image_objects: HashSet::new(),
             shading_cache: HashMap::new(),
             form_font_overrides: Vec::new(),
             form_resources: Vec::new(),
@@ -490,6 +517,9 @@ impl<'a> ContentInterpreter<'a> {
             cmyk_cache: RefCell::new(None),
             cs_cache: RefCell::new(HashMap::new()),
             max_operand_stack_depth: 10_000, // M3: Match ParseLimits::default()
+            max_graphics_state_depth: 256,
+            max_marked_content_depth: 128,
+            resource_limit_hit: false,
         }
     }
 
@@ -505,6 +535,38 @@ impl<'a> ContentInterpreter<'a> {
         self
     }
 
+    /// Override the retained graphics-state (`q`) depth limit.
+    pub fn with_graphics_state_limit(mut self, max_depth: usize) -> Self {
+        self.max_graphics_state_depth = max_depth;
+        self
+    }
+
+    /// Override the marked-content (BMC/BDC) nesting limit.
+    pub fn with_marked_content_limit(mut self, max_depth: usize) -> Self {
+        self.max_marked_content_depth = max_depth;
+        self
+    }
+
+    /// Apply the content-related limits from a document's [`ParseLimits`].
+    ///
+    /// [`Self::with_document`] calls this automatically. It remains public for
+    /// callers that interpret standalone streams while enforcing the same
+    /// policy as a parsed document.
+    pub fn with_limits(mut self, limits: &ParseLimits) -> Self {
+        self.apply_limits(limits);
+        self
+    }
+
+    fn apply_limits(&mut self, limits: &ParseLimits) {
+        self.max_ops = limits.max_page_operators;
+        self.max_operand_stack_depth = limits.max_operand_stack_depth as usize;
+        self.max_graphics_state_depth = limits.max_graphics_state_depth as usize;
+        self.max_marked_content_depth = limits.max_marked_content_depth as usize;
+        self.max_image_cache_bytes = limits.max_image_cache_bytes;
+        self.max_font_cache_bytes = limits.max_font_cache_bytes;
+        self.parse_limits = limits.clone();
+    }
+
     /// True once the page has hit any anti-hang ceiling: emitted commands,
     /// executed operators, or the wall-clock deadline. Checked by the top-level
     /// loop and the recursive form/tiling emitters so a runaway page is
@@ -512,7 +574,8 @@ impl<'a> ContentInterpreter<'a> {
     /// raw call fanout, or per-call time (e.g. per-cell shading rasterization).
     /// The clock is sampled at most once per 256 operators to keep it cheap.
     fn over_budget(&mut self) -> bool {
-        if self.display_list.commands.len() >= self.max_commands
+        if self.resource_limit_hit
+            || self.display_list.commands.len() >= self.max_commands
             || self.ops_executed >= self.max_ops
         {
             return true;
@@ -521,7 +584,7 @@ impl<'a> ContentInterpreter<'a> {
             if let Some(deadline) = self.deadline {
                 if self.ops_executed.wrapping_sub(self.last_clock_op) >= 16 {
                     self.last_clock_op = self.ops_executed;
-                    if std::time::Instant::now() >= deadline {
+                    if zpdf_core::time::Instant::now() >= deadline {
                         self.timed_out = true;
                         tracing::warn!("content interpret exceeded time budget; truncating page");
                     }
@@ -535,6 +598,19 @@ impl<'a> ContentInterpreter<'a> {
     /// push would exceed the limit.
     fn operand_stack_full(&self) -> bool {
         self.operand_stack.len() >= self.max_operand_stack_depth
+    }
+
+    fn push_operand(&mut self, obj: PdfObject) -> bool {
+        if self.operand_stack_full() {
+            tracing::warn!(
+                "operand stack exceeded {} entries; truncating page",
+                self.max_operand_stack_depth
+            );
+            self.resource_limit_hit = true;
+            return false;
+        }
+        self.operand_stack.push(obj);
+        true
     }
 
     /// Look a value up through the form-resources stack (innermost first),
@@ -583,6 +659,18 @@ impl<'a> ContentInterpreter<'a> {
         self
     }
 
+    /// Translate the initial CTM by `(dx, dy)`, exactly as a leading
+    /// `1 0 0 1 dx dy cm` operator would (concatenated onto the current CTM,
+    /// leaving `base_ctm` untouched). This lets a caller apply a CropBox-origin
+    /// shift — e.g. AutoCAD pages whose content lives at a non-zero MediaBox/
+    /// CropBox origin — without prepending that operator to a *copy* of the whole
+    /// content stream (on a 20+ MB stream that duplicate is pure waste). Call
+    /// after [`with_page_rotation`](Self::with_page_rotation).
+    pub fn with_content_translation(mut self, dx: f64, dy: f64) -> Self {
+        self.current.ctm = self.current.ctm.concat(&Matrix::translate(dx, dy));
+        self
+    }
+
     pub fn with_fonts(mut self, cache: &'a mut FontCache) -> Self {
         self.font_cache = Some(cache);
         self
@@ -605,6 +693,7 @@ impl<'a> ContentInterpreter<'a> {
     }
 
     pub fn with_document(mut self, file: &'a PdfFile, resources: &'a ResourceDict) -> Self {
+        self.apply_limits(file.limits());
         self.file = Some(file);
         self.resources = Some(resources);
         self
@@ -612,6 +701,12 @@ impl<'a> ContentInterpreter<'a> {
 
     pub fn with_images(mut self, cache: &'a mut ImageCache) -> Self {
         self.image_cache = Some(cache);
+        self
+    }
+
+    /// Override aggregate decoded-image cache admission for standalone use.
+    pub fn with_image_cache_limit(mut self, max_bytes: u64) -> Self {
+        self.max_image_cache_bytes = max_bytes;
         self
     }
 
@@ -656,7 +751,7 @@ impl<'a> ContentInterpreter<'a> {
     pub fn interpret(mut self, content: &[u8]) -> DisplayList {
         // Arm the interpret wall-clock backstop (unless already set by a caller).
         if self.deadline.is_none() {
-            self.deadline = Some(std::time::Instant::now() + INTERPRET_BUDGET);
+            self.deadline = Some(zpdf_core::time::Instant::now() + INTERPRET_BUDGET);
         }
         let tokenizer = ContentTokenizer::new(content);
 
@@ -670,15 +765,9 @@ impl<'a> ContentInterpreter<'a> {
             }
             match token {
                 ContentToken::Operand(obj) => {
-                    // M3 Fix: Enforce operand stack depth limit
-                    if self.operand_stack_full() {
-                        tracing::warn!(
-                            "operand stack exceeded {} entries; truncating page",
-                            self.max_operand_stack_depth
-                        );
+                    if !self.push_operand(obj) {
                         break;
                     }
-                    self.operand_stack.push(obj);
                 }
                 ContentToken::Operator(op) => {
                     self.execute_operator(&op);
@@ -728,6 +817,7 @@ impl<'a> ContentInterpreter<'a> {
         self.operand_stack
             .pop()
             .and_then(|o| o.as_f64().ok())
+            .filter(|n| n.is_finite())
             .unwrap_or(0.0)
     }
 
@@ -776,6 +866,14 @@ impl<'a> ContentInterpreter<'a> {
         match op {
             // -- Graphics state --
             "q" => {
+                if self.state_stack.len() >= self.max_graphics_state_depth {
+                    tracing::warn!(
+                        "graphics-state stack exceeded {} entries; truncating page",
+                        self.max_graphics_state_depth
+                    );
+                    self.resource_limit_hit = true;
+                    return;
+                }
                 self.state_stack.push(self.current.clone());
                 self.current.clip_depth = 0;
             }
@@ -803,7 +901,12 @@ impl<'a> ContentInterpreter<'a> {
                 let b = self.pop_f64();
                 let a = self.pop_f64();
                 let m = Matrix::new(a, b, c, d, e, f);
-                self.current.ctm = self.current.ctm.concat(&m);
+                let next = self.current.ctm.concat(&m);
+                if next.is_finite() {
+                    self.current.ctm = next;
+                } else {
+                    tracing::warn!("content transform overflowed; ignoring cm operator");
+                }
             }
             "w" => self.current.line_width = self.pop_f64() as f32,
             "J" => {
@@ -1082,9 +1185,12 @@ impl<'a> ContentInterpreter<'a> {
                 self.text_active = true;
                 self.text_matrix = Matrix::identity();
                 self.text_line_matrix = Matrix::identity();
+                self.text_clip_accum = None;
+                self.text_clip_requested = false;
             }
             "ET" => {
                 self.text_active = false;
+                self.apply_text_clip();
             }
             "Tf" => {
                 let size = self.pop_f64() as f32;
@@ -1196,11 +1302,27 @@ impl<'a> ContentInterpreter<'a> {
 
             // -- Marked content --
             "BMC" => {
+                if self.mc_stack.len() >= self.max_marked_content_depth {
+                    tracing::warn!(
+                        "marked-content stack exceeded {} entries; truncating page",
+                        self.max_marked_content_depth
+                    );
+                    self.resource_limit_hit = true;
+                    return;
+                }
                 self.mc_depth += 1;
                 // A plain marked-content sequence declares no /MCID.
                 self.mc_stack.push(None);
             }
             "BDC" => {
+                if self.mc_stack.len() >= self.max_marked_content_depth {
+                    tracing::warn!(
+                        "marked-content stack exceeded {} entries; truncating page",
+                        self.max_marked_content_depth
+                    );
+                    self.resource_limit_hit = true;
+                    return;
+                }
                 // Operands: tag (first) then properties (top of stack).
                 let props = self.operand_stack.pop();
                 let tag = match self.operand_stack.pop() {
@@ -1518,7 +1640,7 @@ impl<'a> ContentInterpreter<'a> {
             }
             // Inline profile streams (synthetic content; the spec requires an
             // indirect stream) have no object id to cache under.
-            PdfObject::Stream(s) => build_inline_icc_transform(s, intent),
+            PdfObject::Stream(s) => build_inline_icc_transform(file, s, intent),
             _ => None,
         }?;
         if transform.components() != n.max(1) as usize {
@@ -1979,7 +2101,7 @@ impl<'a> ContentInterpreter<'a> {
         };
         let content = match file
             .resolve_stream_data(pat_id)
-            .or_else(|_| zpdf_parser::filters::decode_stream(&stream.data, &stream.dict))
+            .or_else(|_| decode_stream_for_file(Some(file), &stream.data, &stream.dict))
         {
             Ok(d) => d,
             Err(e) => {
@@ -2169,7 +2291,13 @@ impl<'a> ContentInterpreter<'a> {
             tracing::debug!("mesh shading type {shading_type} is not a stream");
             return None;
         };
-        let data = zpdf_parser::filters::decode_stream(&stream.data, &stream.dict).ok()?;
+        let data = match (obj, self.file) {
+            (PdfObject::Ref(id), Some(file)) => file
+                .resolve_stream_data(*id)
+                .or_else(|_| decode_stream_for_file(Some(file), &stream.data, &stream.dict))
+                .ok()?,
+            _ => decode_stream_for_file(self.file, &stream.data, &stream.dict).ok()?,
+        };
 
         let bits_coord = dict.get_i64("BitsPerCoordinate").ok()? as u32;
         let bits_comp = dict.get_i64("BitsPerComponent").ok()? as u32;
@@ -2328,6 +2456,13 @@ impl<'a> ContentInterpreter<'a> {
     /// whole page — that rasterizes a full-page gradient per call, which a map
     /// with hundreds of small `sh` markers makes pathologically slow).
     fn paint_shading_op(&mut self, name: &str) {
+        // Shadings are represented by decoded images in the display list. Text
+        // and table extraction intentionally omit an image cache, so avoid all
+        // function parsing, mesh construction, and raster work when there is no
+        // store in which the resulting pixels could be retained.
+        if self.image_cache.is_none() {
+            return;
+        }
         let (sh_obj, cache_id) = match self.lookup_res(|r| r.shadings_inline.get(name).cloned()) {
             Some(o) => (o, None),
             None => match self.lookup_res(|r| r.shadings.get(name).copied()) {
@@ -2388,11 +2523,9 @@ impl<'a> ContentInterpreter<'a> {
             has_alpha: true,
             premultiplied: true,
         };
-        let image_cache = match self.image_cache.as_mut() {
-            Some(c) => c,
-            None => return,
+        let Some(image_id) = self.admit_image(image) else {
+            return;
         };
-        let image_id = image_cache.insert(image);
         // Unit-square image -> page-space region.
         let transform = Matrix::new(
             region.width(),
@@ -3031,6 +3164,16 @@ impl<'a> ContentInterpreter<'a> {
     }
 
     fn do_image_xobject(&mut self, obj_id: zpdf_core::ObjectId, stream: &zpdf_core::PdfStream) {
+        // Without an image cache there is nowhere to retain the decoded pixels
+        // referenced by a DrawImage command, so avoid paying the stream/image
+        // decode cost only to discard the result below.
+        if self.image_cache.is_none() {
+            return;
+        }
+        if self.rejected_image_objects.contains(&obj_id) {
+            return;
+        }
+
         // Fast path: this image object was already decoded — re-emit it under the
         // current CTM/alpha without re-decoding (huge win for repeated symbols).
         if let Some(&image_id) = self.image_obj_cache.get(&obj_id) {
@@ -3080,11 +3223,12 @@ impl<'a> ContentInterpreter<'a> {
             intent,
         );
         let colorspace = self.colormanage_cmyk_image(colorspace);
-        let mut image = match zpdf_image::decode_image_xobject_resolved(
+        let mut image = match zpdf_image::decode_image_xobject_resolved_with_limits(
             &decoded_data,
             &image_dict,
             self.fill_rgb_u8(),
             colorspace,
+            &self.parse_limits,
         ) {
             Ok(img) => img,
             Err(e) => {
@@ -3098,18 +3242,18 @@ impl<'a> ContentInterpreter<'a> {
         // /Mask as a stream ref is a 1-bpc stencil; /Mask colour-key arrays
         // were already handled inside decode_image_xobject_resolved.
         if let Ok(smask_ref) = stream.dict.get_ref("SMask") {
-            fold_soft_mask(&mut image, smask_ref, file);
+            fold_soft_mask(&mut image, smask_ref, file, &self.parse_limits);
         } else if let Ok(mask_ref) = stream.dict.get_ref("Mask") {
-            fold_stencil_mask(&mut image, mask_ref, file);
+            fold_stencil_mask(&mut image, mask_ref, file, &self.parse_limits);
         }
 
         // Insert once and remember the id so repeat draws skip the decode above.
         // `/ImageMask` stencils bake in the fill colour, so they aren't cached.
         let is_stencil = matches!(image_dict.get("ImageMask"), Some(PdfObject::Bool(true)));
-        let Some(cache) = self.image_cache.as_mut() else {
+        let Some(image_id) = self.admit_image(image) else {
+            self.rejected_image_objects.insert(obj_id);
             return;
         };
-        let image_id = cache.insert(image);
         if !is_stencil {
             self.image_obj_cache.insert(obj_id, image_id);
         }
@@ -3133,13 +3277,15 @@ impl<'a> ContentInterpreter<'a> {
         {
             return;
         }
-        let decoded = match zpdf_parser::filters::decode_stream(&data, &norm) {
-            Ok(d) => d,
-            Err(e) => {
-                tracing::warn!("inline image: filter decode failed: {e}");
-                return;
-            }
-        };
+        let decoded =
+            match zpdf_parser::filters::decode_stream_with_limits(&data, &norm, &self.parse_limits)
+            {
+                Ok(d) => d,
+                Err(e) => {
+                    tracing::warn!("inline image: filter decode failed: {e}");
+                    return;
+                }
+            };
         // An inline-image /CS naming a non-device space refers to a
         // /ColorSpace resource; substitute the resolved object.
         if let Some(PdfObject::Name(n)) = norm.get("ColorSpace") {
@@ -3172,11 +3318,12 @@ impl<'a> ContentInterpreter<'a> {
             intent,
         );
         let colorspace = self.colormanage_cmyk_image(colorspace);
-        match zpdf_image::decode_image_xobject_resolved(
+        match zpdf_image::decode_image_xobject_resolved_with_limits(
             &decoded,
             &norm,
             self.fill_rgb_u8(),
             colorspace,
+            &self.parse_limits,
         ) {
             Ok(img) => self.emit_draw_image(img),
             Err(e) => tracing::warn!("inline image: {e}"),
@@ -3191,17 +3338,28 @@ impl<'a> ContentInterpreter<'a> {
     }
 
     fn emit_draw_image(&mut self, image: zpdf_image::DecodedImage) {
-        let image_cache = match self.image_cache.as_mut() {
-            Some(c) => c,
-            None => return,
+        let Some(image_id) = self.admit_image(image) else {
+            return;
         };
-        let image_id = image_cache.insert(image);
         let cmd = RenderCommand::DrawImage(ImageDraw {
             image_id,
             transform: self.current.ctm,
             alpha: self.current.fill_alpha,
         });
         self.emit_painted(cmd);
+    }
+
+    fn admit_image(&mut self, image: zpdf_image::DecodedImage) -> Option<zpdf_image::ImageId> {
+        let bytes = image.data.capacity();
+        let cache = self.image_cache.as_mut()?;
+        let id = cache.try_insert_with_limit(image, self.max_image_cache_bytes);
+        if id.is_none() {
+            tracing::warn!(
+                "image cache byte limit ({}) or ID capacity reached; dropping {bytes}-byte image",
+                self.max_image_cache_bytes
+            );
+        }
+        id
     }
 
     /// Replay a form XObject. `xobj_id` is the form's object id for a real
@@ -3229,7 +3387,7 @@ impl<'a> ContentInterpreter<'a> {
         // /Filter refs and caching (with a direct-decode fallback). A synthetic
         // stream has no object id, so its bytes are decoded directly — never
         // looked up in the xref / repair machinery.
-        let direct = || zpdf_parser::filters::decode_stream(&stream.data, &stream.dict);
+        let direct = || decode_stream_for_file(Some(file), &stream.data, &stream.dict);
         let decoded = match xobj_id {
             Some(id) => file.resolve_stream_data(id).or_else(|_| direct()),
             None => direct(),
@@ -3353,15 +3511,9 @@ impl<'a> ContentInterpreter<'a> {
             }
             match token {
                 ContentToken::Operand(obj) => {
-                    // M3 Fix: Enforce operand stack depth limit
-                    if self.operand_stack_full() {
-                        tracing::warn!(
-                            "operand stack exceeded {} entries in form XObject; truncating",
-                            self.max_operand_stack_depth
-                        );
+                    if !self.push_operand(obj) {
                         break;
                     }
-                    self.operand_stack.push(obj);
                 }
                 ContentToken::Operator(op) => {
                     self.execute_operator(&op);
@@ -3453,6 +3605,7 @@ impl<'a> ContentInterpreter<'a> {
 
         let mut overrides = HashMap::new();
         let form_depth = self.form_font_overrides.len();
+        let max_font_bytes = self.max_font_cache_bytes;
 
         let fc = match self.font_cache.as_mut() {
             Some(fc) => fc,
@@ -3475,43 +3628,48 @@ impl<'a> ContentInterpreter<'a> {
                     }
                     _ => return Ok(()),
                 };
-                fc.insert(target.to_string(), font);
-                Ok(())
+                fc.try_insert_with_limit(target.to_string(), font, max_font_bytes)
+                    .map(|_| ())
+                    .ok_or_else(|| {
+                        zpdf_core::Error::StreamDecode(format!(
+                            "font cache byte limit ({max_font_bytes}) or ID capacity reached"
+                        ))
+                    })
             };
 
             match obj {
                 PdfObject::Ref(font_ref) => {
-                    let page_has_same_name = page_font_ids.contains_key(&name.0);
-                    let page_has_same_obj = page_font_ids
+                    // If the page already caches this exact font under this same
+                    // name, the plain name already resolves to it — no override.
+                    let page_same_obj = page_font_ids
                         .get(&name.0)
                         .map(|id| *id == *font_ref)
                         .unwrap_or(false);
-
-                    if page_has_same_name && page_has_same_obj {
+                    if page_same_obj {
                         continue;
                     }
 
-                    if page_has_same_name && !page_has_same_obj {
-                        let unique_name = format!("__form{}_{}", form_depth, name.0);
-                        if fc.get_by_name(&unique_name).is_none() {
-                            if let Err(e) = load_into(fc, &unique_name) {
-                                tracing::debug!("form font {}: {e}", name.0);
-                                fc.insert(
-                                    unique_name.clone(),
-                                    zpdf_font::LoadedFont::new_placeholder(name.0.clone()),
-                                );
-                            }
-                        }
-                        overrides.insert(name.0.clone(), unique_name);
-                    } else if fc.get_by_name(&name.0).is_none() {
-                        if let Err(e) = load_into(fc, &name.0) {
+                    // Otherwise scope the cache slot by the font's object id.
+                    // Sibling form XObjects routinely reuse the same resource
+                    // name for *different* fonts (ArchiCAD/GraphiSoft emit /R7,
+                    // /R9 in every form). Keying the shared cache by name — even
+                    // by (form-depth, name) — collides for two siblings at the
+                    // same depth: the first-loaded font won and every later
+                    // form's text rendered with the wrong subset. An object-id
+                    // key also dedupes a font shared across forms (loaded once,
+                    // reused).
+                    let unique_name = format!("__font_{}_{}", font_ref.0, font_ref.1);
+                    if fc.get_by_name(&unique_name).is_none() {
+                        if let Err(e) = load_into(fc, &unique_name) {
                             tracing::debug!("form font {}: {e}", name.0);
-                            fc.insert(
-                                name.0.clone(),
+                            let _ = fc.try_insert_with_limit(
+                                unique_name.clone(),
                                 zpdf_font::LoadedFont::new_placeholder(name.0.clone()),
+                                max_font_bytes,
                             );
                         }
                     }
+                    overrides.insert(name.0.clone(), unique_name);
                 }
                 PdfObject::Dict(_) => {
                     // Inline font dict: rename to avoid clobbering a same-named
@@ -3526,9 +3684,10 @@ impl<'a> ContentInterpreter<'a> {
                     if fc.get_by_name(&target).is_none() {
                         if let Err(e) = load_into(fc, &target) {
                             tracing::debug!("form inline font {}: {e}", name.0);
-                            fc.insert(
+                            let _ = fc.try_insert_with_limit(
                                 target,
                                 zpdf_font::LoadedFont::new_placeholder(name.0.clone()),
+                                max_font_bytes,
                             );
                         }
                     }
@@ -4107,17 +4266,14 @@ impl<'a> ContentInterpreter<'a> {
 
                 let tokenizer = ContentTokenizer::new(&def.content);
                 for token in tokenizer {
+                    if self.over_budget() {
+                        break;
+                    }
                     match token {
                         ContentToken::Operand(obj) => {
-                            // M3 Fix: Enforce operand stack depth limit
-                            if self.operand_stack_full() {
-                                tracing::warn!(
-                                    "operand stack exceeded {} entries in tiling pattern; truncating",
-                                    self.max_operand_stack_depth
-                                );
+                            if !self.push_operand(obj) {
                                 break;
                             }
-                            self.operand_stack.push(obj);
                         }
                         ContentToken::Operator(op) => {
                             self.execute_operator(&op);
@@ -4425,6 +4581,26 @@ impl<'a> ContentInterpreter<'a> {
             _ => cs_produces_no_marks(&self.current.fill_cs),
         };
         let invisible = matches!(self.current.render_mode, 3 | 7) || no_marks;
+        // Text render modes 4–7 also *add the glyph outlines to the clipping
+        // path* (applied at ET). Accumulate them in page space now — regardless
+        // of whether the run is also painted (4=fill+clip, 5=stroke+clip,
+        // 6=fill+stroke+clip, 7=clip only). Without this, a following opaque fill
+        // or image meant to show only through the glyphs paints over everything.
+        if matches!(self.current.render_mode, 4..=7) {
+            self.text_clip_requested = true;
+            if let Some((_, font)) = font_and_id {
+                if !glyphs.is_empty() {
+                    if let Some((clip_path, _)) =
+                        build_glyph_clip_path(&glyphs, &combined, font, font_size, h_scale)
+                    {
+                        match self.text_clip_accum.as_mut() {
+                            Some(accum) => accum.elements.extend(clip_path.elements),
+                            None => self.text_clip_accum = Some(clip_path),
+                        }
+                    }
+                }
+            }
+        }
         if let Some(font_id) = self.current_font_id {
             if !glyphs.is_empty() && !invisible {
                 // A Pattern colour space on the active paint (fill for modes
@@ -4475,6 +4651,33 @@ impl<'a> ContentInterpreter<'a> {
             Matrix::translate(x_offset as f64, 0.0)
         };
         self.text_matrix = self.text_matrix.concat(&advance);
+    }
+
+    /// At `ET`, fold any text-clip accumulated during the block (render modes
+    /// 4–7) into the clip stack. The glyph outlines are already in page space,
+    /// so this mirrors a `W n` clip: push a NonZero `PushClip` and bump
+    /// `clip_depth` so the enclosing `Q` pops it. Without this, a subsequent
+    /// opaque fill or image meant to show only through the glyph shapes paints
+    /// over the whole surrounding clip region.
+    ///
+    /// A clip mode that produced no drawable glyphs (bare font, Type3, empty
+    /// run) leaves nothing to clip to; we skip pushing rather than emit an empty
+    /// path (which the renderer treats as "no clip", not "clip everything out"),
+    /// preserving the prior behaviour for that rare case.
+    fn apply_text_clip(&mut self) {
+        if !self.text_clip_requested {
+            return;
+        }
+        self.text_clip_requested = false;
+        let Some(path) = self.text_clip_accum.take().filter(|p| !p.is_empty()) else {
+            return;
+        };
+        self.intersect_clip_bounds(Self::path_bounds(&path));
+        self.display_list.push(RenderCommand::PushClip {
+            path,
+            rule: FillRule::NonZero,
+        });
+        self.current.clip_depth += 1;
     }
 
     fn adjust_text_position(&mut self, amount: f64) {
@@ -4692,13 +4895,26 @@ fn synthetic_form_stream(gen: &zpdf_document::forms::GeneratedAppearance) -> zpd
     zpdf_core::PdfStream::new(dict, gen.content.clone())
 }
 
-/// Build an ICC transform from an inline (synthetic) profile stream,
-/// bypassing the cache — inline streams have no object id to key on.
+/// Decode an in-memory stream with the owning file's active limits.
+/// The owning file is optional for synthetic standalone content.
+fn decode_stream_for_file(
+    file: Option<&PdfFile>,
+    data: &[u8],
+    dict: &PdfDict,
+) -> zpdf_core::Result<Vec<u8>> {
+    match file {
+        Some(file) => zpdf_parser::filters::decode_stream_with_limits(data, dict, file.limits()),
+        None => zpdf_parser::filters::decode_stream(data, dict),
+    }
+}
+
+/// Build an ICC transform from an inline (synthetic) profile stream.
 fn build_inline_icc_transform(
+    file: Option<&PdfFile>,
     s: &zpdf_core::PdfStream,
     intent: zpdf_color::RenderIntent,
 ) -> Option<std::sync::Arc<zpdf_color::IccTransform>> {
-    let data = zpdf_parser::filters::decode_stream(&s.data, &s.dict).ok()?;
+    let data = decode_stream_for_file(file, &s.data, &s.dict).ok()?;
     match zpdf_color::IccTransform::from_profile_bytes(&data, intent) {
         Ok(t) => Some(std::sync::Arc::new(t)),
         Err(e) => {
@@ -4758,7 +4974,7 @@ fn resolve_image_colorspace(
                             (Some(id), Some(f)) => {
                                 cache.get_or_build(id, intent, || f.resolve_stream_data(id).ok())
                             }
-                            (None, _) => build_inline_icc_transform(stream, intent),
+                            (None, _) => build_inline_icc_transform(file, stream, intent),
                             _ => None,
                         };
                         if let Some(t) = transform {
@@ -4794,7 +5010,7 @@ fn resolve_image_colorspace(
                         PdfObject::String(s) => s.as_bytes().to_vec(),
                         PdfObject::Ref(r) => file?.resolve_stream_data(*r).ok()?,
                         PdfObject::Stream(s) => {
-                            zpdf_parser::filters::decode_stream(&s.data, &s.dict).ok()?
+                            decode_stream_for_file(file, &s.data, &s.dict).ok()?
                         }
                         _ => return None,
                     };
@@ -4824,6 +5040,7 @@ fn fold_soft_mask(
     image: &mut zpdf_image::DecodedImage,
     smask_ref: zpdf_core::ObjectId,
     file: &PdfFile,
+    limits: &ParseLimits,
 ) {
     let obj = match file.resolve(smask_ref) {
         Ok(o) => o,
@@ -4842,11 +5059,12 @@ fn fold_soft_mask(
     };
     let dict = resolve_image_metadata(file, &stream.dict);
     // SMasks are DeviceGray by definition (spec table 144).
-    match zpdf_image::decode_image_xobject_resolved(
+    match zpdf_image::decode_image_xobject_resolved_with_limits(
         &data,
         &dict,
         [0, 0, 0],
         Some(zpdf_image::ResolvedColorSpace::Gray),
+        limits,
     ) {
         Ok(mask) => zpdf_image::apply_smask_image(image, &mask),
         Err(e) => tracing::warn!("failed to decode /SMask image: {e}"),
@@ -4859,6 +5077,7 @@ fn fold_stencil_mask(
     image: &mut zpdf_image::DecodedImage,
     mask_ref: zpdf_core::ObjectId,
     file: &PdfFile,
+    limits: &ParseLimits,
 ) {
     let obj = match file.resolve(mask_ref) {
         Ok(o) => o,
@@ -4881,7 +5100,7 @@ fn fold_stencil_mask(
     let width = dict.get_i64("Width").unwrap_or(0) as u32;
     let height = dict.get_i64("Height").unwrap_or(0) as u32;
     let invert = zpdf_image::mask_decode_inverts(&dict);
-    zpdf_image::apply_stencil_mask(image, &data, width, height, invert);
+    zpdf_image::apply_stencil_mask_with_limits(image, &data, width, height, invert, limits);
 }
 
 /// Expand the abbreviated keys/values of an inline-image parameter dict to their
@@ -4956,6 +5175,131 @@ mod tests {
         let page_rect = Rect::new(0.0, 0.0, 612.0, 792.0);
         let dl = ContentInterpreter::new(page_rect).interpret(content);
         assert_eq!(dl.commands.len(), 2);
+    }
+
+    // ---- Text clipping (render modes 4–7) ----
+
+    fn hex_bytes(s: &str) -> Vec<u8> {
+        (0..s.len())
+            .step_by(2)
+            .map(|i| u8::from_str_radix(&s[i..i + 2], 16).unwrap())
+            .collect()
+    }
+
+    // A minimal 8-glyph TrueType font carrying real contours for glyphs 3..=6,
+    // used as an Identity-CID composite so `<0003>` etc. resolve to those GIDs.
+    const FONT_PRESENT_HEX: &str = concat!(
+        "00010000000a0080000300204f532f32412841d30000012800000060636d6170000c008a0000019c00000034676c7966",
+        "9c789c74000001e400000068686561642e66b048000000ac000000366868656104b2025a000000e400000024686d7478",
+        "0258000000000188000000126c6f636100680071000001d0000000126d617870000a000600000108000000206e616d65",
+        "00995cc80000024c0000003c706f7374d625404700000288000000470001000000010000d0fc3df65f0f3cf5000103e8",
+        "00000000e67d365600000000e67d36560064000001f402bc000000030002000000000000000100000320ff3800000258",
+        "000000c80190000100000000000000000000000000000001000100000008000400010000000000020000000000000000",
+        "000000000000000000030258019000050004000000000000000000000000000000000000000000000000000000000000",
+        "0000000000010000000000000000000000003f3f3f3f0000003100370000000000000000000000000000000000000000",
+        "000000000020000002580000000000000000000000000000000000000000000200000003000000140003000100000014",
+        "00040020000000040004000100000037ffff00000031ffffffd00001000000000000000000000000000d001a00270034",
+        "0034000000010064000001f402bc000300003311211164019002bcfd440000010064000001f402bc0003000033112111",
+        "64019002bcfd440000010064000001f402bc000300003311211164019002bcfd440000010064000001f402bc00030000",
+        "3311211164019002bcfd4400000000040036000100000000000100010000000100000000000200010001000300010409",
+        "000100020002000300010409000200020004545200540052000200000000000000000000000000000000000000000000",
+        "000000000000000000080000010201030104010501060107010802673102673202673302673402673502673602673700",
+    );
+
+    #[test]
+    fn text_clip_mode_confines_following_fill_to_glyphs() {
+        // PDF text render modes 4–7 add the shown glyph outlines to the clipping
+        // path, applied at ET. Without this a following opaque fill/image that
+        // was meant to appear only through the glyph shapes paints over the whole
+        // surrounding region. A `7 Tr` (clip-only) show followed by a
+        // page-covering fill inside one q…Q must therefore emit a text-clip
+        // PushClip before the fill (popped by the enclosing Q), while the
+        // clip-only text itself paints no visible glyph run.
+        let kinds = |content: &[u8]| -> Vec<&'static str> {
+            let mut fonts = FontCache::new();
+            let mut f = zpdf_font::LoadedFont::new_with_data(
+                zpdf_font::PdfFontType::Type0CidType2,
+                "Sub".into(),
+                hex_bytes(FONT_PRESENT_HEX),
+                zpdf_font::CidWidths::new(1000.0),
+            );
+            f.cid_cmap = Some(zpdf_font::cmap::CidCMap::identity(0));
+            fonts.insert("F".to_string(), f);
+            let dl = ContentInterpreter::new(Rect::new(0.0, 0.0, 612.0, 792.0))
+                .with_fonts(&mut fonts)
+                .interpret(content);
+            dl.commands
+                .iter()
+                .map(|c| match c {
+                    RenderCommand::PushClip { .. } => "push",
+                    RenderCommand::PopClip => "pop",
+                    RenderCommand::FillPath { .. } => "fill",
+                    RenderCommand::DrawGlyphRun(_) => "glyph",
+                    _ => "other",
+                })
+                .collect()
+        };
+
+        let clip_kinds = kinds(b"q BT /F 40 Tf 7 Tr <0003000400050006> Tj ET 0 0 1000 1000 re f Q");
+        // Baseline: identical but ordinary fill text (mode 0) — no text clip.
+        let base_kinds = kinds(b"q BT /F 40 Tf 0 Tr <0003000400050006> Tj ET 0 0 1000 1000 re f Q");
+
+        assert!(
+            !clip_kinds.contains(&"glyph"),
+            "mode-7 text paints nothing: {clip_kinds:?}"
+        );
+        assert!(
+            base_kinds.contains(&"glyph"),
+            "mode-0 text paints a glyph run: {base_kinds:?}"
+        );
+
+        let fi = clip_kinds.iter().position(|k| *k == "fill").expect("fill");
+        assert!(
+            clip_kinds[..fi].contains(&"push"),
+            "text clip pushed before the fill: {clip_kinds:?}"
+        );
+        let bfi = base_kinds.iter().position(|k| *k == "fill").expect("fill");
+        assert!(
+            !base_kinds[..bfi].contains(&"push"),
+            "no clip without a clip render mode: {base_kinds:?}"
+        );
+
+        assert_eq!(
+            clip_kinds.iter().filter(|k| **k == "push").count(),
+            clip_kinds.iter().filter(|k| **k == "pop").count(),
+            "clips balanced: {clip_kinds:?}"
+        );
+    }
+
+    #[test]
+    fn with_content_translation_shifts_emitted_geometry() {
+        // with_content_translation applies a (dx, dy) shift as the initial CTM,
+        // exactly like a leading `1 0 0 1 dx dy cm`, without prepending that
+        // operator to a copy of the whole content stream. Emitted geometry must
+        // move by exactly (dx, dy) versus an untranslated interpret.
+        let content = b"10 20 5 5 re f";
+        let page = Rect::new(0.0, 0.0, 100.0, 100.0);
+        let first_move = |dl: &DisplayList| -> (f64, f64) {
+            for c in &dl.commands {
+                if let RenderCommand::FillPath { path, .. } = c {
+                    if let Some(PathElement::MoveTo(p)) = path.elements.first() {
+                        return (p.x, p.y);
+                    }
+                }
+            }
+            panic!("no fill emitted");
+        };
+        let base = first_move(&ContentInterpreter::new(page).interpret(content));
+        let shifted = first_move(
+            &ContentInterpreter::new(page)
+                .with_content_translation(100.0, 200.0)
+                .interpret(content),
+        );
+        assert!(
+            (shifted.0 - (base.0 + 100.0)).abs() < 1e-6
+                && (shifted.1 - (base.1 + 200.0)).abs() < 1e-6,
+            "content shifted by exactly (100, 200): base={base:?} shifted={shifted:?}"
+        );
     }
 
     // ---- Ruled-line capture (rule sink for table detection) ----
@@ -5832,5 +6176,135 @@ mod tests {
             }
             other => panic!("expected Tint, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn graphics_state_limit_truncates_before_unbounded_clones() {
+        let page = Rect::new(0.0, 0.0, 10.0, 10.0);
+        let dl = ContentInterpreter::new(page)
+            .with_graphics_state_limit(2)
+            .interpret(b"q q q 0 0 1 1 re f");
+        assert!(!dl
+            .commands
+            .iter()
+            .any(|c| matches!(c, RenderCommand::FillPath { .. })));
+
+        let dl = ContentInterpreter::new(page)
+            .with_graphics_state_limit(2)
+            .interpret(b"q q 0 0 1 1 re f Q Q");
+        assert!(dl
+            .commands
+            .iter()
+            .any(|c| matches!(c, RenderCommand::FillPath { .. })));
+    }
+
+    #[test]
+    fn marked_content_limit_truncates_before_unbounded_stack_growth() {
+        let dl = ContentInterpreter::new(Rect::new(0.0, 0.0, 10.0, 10.0))
+            .with_marked_content_limit(2)
+            .interpret(b"/Span BMC /Span BMC /Span BMC 0 0 1 1 re f");
+        assert!(!dl
+            .commands
+            .iter()
+            .any(|c| matches!(c, RenderCommand::FillPath { .. })));
+    }
+
+    #[test]
+    fn parse_limits_configure_all_content_budgets() {
+        let limits = ParseLimits {
+            max_page_operators: 7,
+            max_operand_stack_depth: 8,
+            max_graphics_state_depth: 9,
+            max_marked_content_depth: 10,
+            max_image_cache_bytes: 11,
+            max_font_cache_bytes: 12,
+            max_image_pixels: 13,
+            ..ParseLimits::default()
+        };
+        let interp = ContentInterpreter::new(Rect::new(0.0, 0.0, 10.0, 10.0)).with_limits(&limits);
+        assert_eq!(interp.max_ops, 7);
+        assert_eq!(interp.max_operand_stack_depth, 8);
+        assert_eq!(interp.max_graphics_state_depth, 9);
+        assert_eq!(interp.max_marked_content_depth, 10);
+        assert_eq!(interp.max_image_cache_bytes, 11);
+        assert_eq!(interp.max_font_cache_bytes, 12);
+        assert_eq!(interp.parse_limits.max_image_pixels, 13);
+    }
+
+    #[test]
+    fn inline_images_honor_custom_pixel_limit() {
+        let limits = ParseLimits {
+            max_image_pixels: 3,
+            ..ParseLimits::default()
+        };
+        let mut dict = PdfDict::new();
+        dict.insert(zpdf_core::PdfName::new("W"), PdfObject::Integer(2));
+        dict.insert(zpdf_core::PdfName::new("H"), PdfObject::Integer(2));
+        dict.insert(zpdf_core::PdfName::new("BPC"), PdfObject::Integer(8));
+        dict.insert(
+            zpdf_core::PdfName::new("CS"),
+            PdfObject::Name(zpdf_core::PdfName::new("G")),
+        );
+
+        let mut cache = ImageCache::new();
+        {
+            let mut interp = ContentInterpreter::new(Rect::new(0.0, 0.0, 10.0, 10.0))
+                .with_images(&mut cache)
+                .with_limits(&limits);
+            interp.do_inline_image(dict, vec![0; 4]);
+            assert!(!interp
+                .display_list
+                .commands
+                .iter()
+                .any(|command| matches!(command, RenderCommand::DrawImage(_))));
+        }
+        assert!(cache.is_empty());
+    }
+
+    #[test]
+    fn image_cache_limit_drops_draw_without_retaining_pixels() {
+        let mut cache = ImageCache::new();
+        {
+            let mut interp = ContentInterpreter::new(Rect::new(0.0, 0.0, 10.0, 10.0))
+                .with_images(&mut cache)
+                .with_image_cache_limit(3);
+            interp.emit_draw_image(zpdf_image::DecodedImage {
+                width: 1,
+                height: 1,
+                data: vec![0, 0, 0, 255],
+                has_alpha: false,
+                premultiplied: false,
+            });
+            assert!(!interp
+                .display_list
+                .commands
+                .iter()
+                .any(|command| matches!(command, RenderCommand::DrawImage(_))));
+        }
+        assert!(cache.is_empty());
+        assert_eq!(cache.bytes_used(), 0);
+    }
+
+    #[test]
+    fn non_finite_and_overflowing_transforms_are_ignored() {
+        let mut interp = ContentInterpreter::new(Rect::new(0.0, 0.0, 10.0, 10.0));
+        interp.operand_stack.push(PdfObject::Real(f64::INFINITY));
+        assert_eq!(interp.pop_f64(), 0.0);
+
+        let scale = |interp: &mut ContentInterpreter<'_>| {
+            interp.operand_stack.extend([
+                PdfObject::Real(1.0e308),
+                PdfObject::Real(0.0),
+                PdfObject::Real(0.0),
+                PdfObject::Real(1.0e308),
+                PdfObject::Real(0.0),
+                PdfObject::Real(0.0),
+            ]);
+            interp.execute_operator("cm");
+            interp.operand_stack.clear();
+        };
+        scale(&mut interp);
+        scale(&mut interp); // would overflow without the post-concat guard
+        assert!(interp.current.ctm.is_finite());
     }
 }

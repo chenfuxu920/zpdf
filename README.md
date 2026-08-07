@@ -40,6 +40,24 @@ GPU (wgpu) renderers whose output matches within <1% of pixels.
 - **Fonts** — embedded TrueType, Type1, Type1C/CFF, CID/Type0 (Identity-H,
   `/W`, `/CIDToGIDMap` streams), Type3, the standard-14 fonts; encodings +
   `/Differences`; Quartz-subset recovery; `/ToUnicode` text extraction.
+- **TXT, Markdown & HTML conversion** — text-only conversion skips image
+  decoding entirely; rich Markdown/HTML exports decoded images as PNG assets and
+  includes document/page metadata. Unsupported or malformed images are discarded
+  without interrupting text extraction (`convert_pdf`, CLI `convert`).
+- **PowerPoint (PPTX) export** — converts PDF pages to editable PowerPoint
+  presentations preserving text (with font/size/color/style), shapes
+  (rectangles, ellipses, lines with fill/stroke), and embedded images as native
+  PowerPoint elements rather than rasterizing to images (`zpdf-pptx-export`,
+  CLI `export-pptx`).
+- **SVG export** — vector-faithful page → SVG conversion (`zpdf-svg-export`,
+  CLI `export-svg`). Paths, glyphs, and strokes stay vectors; images embed as
+  base64 PNG; clips/soft masks/blend modes map to SVG equivalents. Verified
+  against the CPU backend via resvg rasterization (zero systematic drift).
+- **WebAssembly** — the full read pipeline (parse + CPU render + text + SVG)
+  compiles to `wasm32-unknown-unknown` (`zpdf-wasm`). Pure Rust with zero C
+  dependencies makes this feasible where native PDF libraries fail. Includes a
+  fully client-side browser demo (`www/`) with drag-drop, page navigation, text
+  extraction, and SVG export — nothing uploads.
 - **Images** — 1/2/4/8/16-bpc, `/Decode`, soft masks, stencil & color-key
   masks, Indexed palettes, CMYK JPEG; bilinear sampling with box-filter
   minification.
@@ -61,8 +79,37 @@ GPU (wgpu) renderers whose output matches within <1% of pixels.
   `/ByteRange` spans vs. CMS `messageDigest`) and **cryptographic signatures**
   (RSA PKCS#1 v1.5 / ECDSA P-256/P-384 over signed attributes using embedded
   certificate public keys). `signatures()` API + CLI `zpdf signatures`.
-  **Note**: does NOT validate certificate trust chains or revocation — reports
-  "cryptographically sound" (bytes intact + signature valid), not "trusted signer."
+  Optional **certificate-chain verification** against caller-provided trust
+  anchors (`trust::verify_certificate_chain`, CLI `--trust roots.pem`) with
+  validity-period checks; revocation (CRL/OCSP) remains out of scope.
+- **Writing & editing** — a full authoring/editing toolkit (`zpdf-writer`):
+  - **Document creation from scratch** (`DocumentBuilder`): pages, text
+    (standard-14 or embedded TrueType with automatic **font subsetting**),
+    JPEG/RGB/RGBA images (alpha → SMask), and vector paths.
+  - **Incremental updates** (ISO 32000-1 §7.5.6): annotations (with baked
+    `/AP` appearance streams), form filling, page rotate/delete/reorder,
+    metadata, text & image stamps, digital signature creation
+    (`adbe.pkcs7.detached`, RSA / ECDSA P-256) — including updates to
+    **encrypted** documents (new objects encrypted with the document key).
+  - **Document merge** (`append_document`): pages plus outlines, AcroForm
+    fields (collision renaming), and optional-content (layer) configuration;
+    page extraction / split.
+  - **Full rewrite** (`rewrite_pdf`): garbage-collect, renumber, decrypt,
+    Flate-compress, optional **image downsampling** — and **encrypt on save**
+    (AES-256 R6 or RC4-128 with user/owner passwords and permissions).
+  - **True redaction** (`redact_page`): removes text/image/path operators
+    intersecting a region from the content stream itself (not a cosmetic box)
+    and drops overlapping annotations.
+  - **Linearization** (`linearize_pdf`): "fast web view" output per
+    ISO 32000-1 Annex F.
+- **PDF/A validation** — a best-effort conformance rule engine for
+  **PDF/A-1b** and **PDF/A-2b** (`pdfa::validate`, CLI `zpdf validate`):
+  encryption/ID/header checks, XMP `pdfaid` identification, `GTS_PDFA1`
+  output intent, font embedding, forbidden features (JavaScript, embedded
+  files, transparency for A-1).
+- **Text extraction quality** — geometric XY-cut reading order with
+  **dehyphenation** (line-break hyphen joining) and **RTL repair** (Hebrew /
+  Arabic visual→logical reordering).
 - **Logical structure / Tagged PDF** — the `/StructTreeRoot` structure tree
   (`struct_tree()`, CLI `struct`) read into a navigable model of structure
   elements with their roles (`/S` resolved through `/RoleMap` to standard types
@@ -76,7 +123,10 @@ GPU (wgpu) renderers whose output matches within <1% of pixels.
 - **CPU rendering** — tiny-skia backend, PNG output at any DPI.
 - **GPU rendering** — wgpu backend (fills, strokes, clips, text, images, blend
   groups); matches the CPU renderer within <1% pixels.
-- **Tooling** — CLI (`info`/`render`/`text`/`tables`/`forms`/`outline`/`links`/`struct`/`attachments`/`signatures`/`compare`/`dump`/`debug-stream`),
+- **Tooling** — CLI with read commands
+  (`info`/`render`/`text`/`search`/`convert`/`export-pptx`/`export-svg`/`tables`/`forms`/`outline`/`links`/`struct`/`attachments`/`signatures`/`validate`/`compare`/`dump`/`debug-stream`)
+  and write commands
+  (`fill`/`merge`/`split`/`optimize`/`annotate`/`redact`/`sign`/`pages`/`set-meta`/`stamp`),
   an interactive winit viewer example, and a native GPUI desktop reader
   (`zpdf-viewer-gpui`).
 
@@ -130,6 +180,26 @@ cargo run -p zpdf-cli --features gpu -- render document.pdf -p 1 -o gpu.png --ba
 cargo run -p zpdf-cli -- text document.pdf -p 1
 cargo run -p zpdf-cli -- compare out.png gpu.png --out diff.png
 
+# Convert the whole document to TXT, rich Markdown, or rich HTML + PNG assets
+cargo run -p zpdf-cli -- convert document.pdf -o document.txt --mode text
+cargo run -p zpdf-cli -- convert document.pdf -o document.md --mode rich
+cargo run -p zpdf-cli -- convert document.pdf -o document.html --mode rich
+
+# Export pages as editable PowerPoint or vector SVG
+cargo run -p zpdf-cli -- export-pptx document.pdf -o presentation.pptx
+cargo run -p zpdf-cli -- export-svg document.pdf -p 1-5 -o page-%d.svg
+
+# Create, edit, and secure PDFs
+cargo run -p zpdf-cli -- merge a.pdf b.pdf -o merged.pdf        # pages + outlines + forms + layers
+cargo run -p zpdf-cli -- annotate document.pdf -p 1 --kind highlight --rect 70,690,340,725 -o annotated.pdf
+cargo run -p zpdf-cli -- redact document.pdf -p 1 --rect 60,690,400,730 -o redacted.pdf
+cargo run -p zpdf-cli -- optimize document.pdf -o smaller.pdf --max-image-dim 1500
+cargo run -p zpdf-cli -- optimize document.pdf -o encrypted.pdf --encrypt aes256 --user-password s3cret
+cargo run -p zpdf-cli -- optimize document.pdf -o linear.pdf --linearize
+cargo run -p zpdf-cli -- sign document.pdf --key key.p8.der --cert cert.der -o signed.pdf
+cargo run -p zpdf-cli -- signatures signed.pdf --trust roots.pem
+cargo run -p zpdf-cli -- validate document.pdf --profile pdfa-2b
+
 # Interactive viewer (pan/zoom/page-flip)
 cargo run -p zpdf-render-wgpu --example viewer -- document.pdf
 
@@ -167,9 +237,52 @@ page_img.save_png("out.png")?;
 Switch `zpdf::cpu::CpuRenderer` for `zpdf::gpu::WgpuRenderer` (with `features = ["gpu-render"]`)
 to render on the GPU — everything upstream is identical. See [docs/library.md](docs/library.md).
 
+### Exporting to SVG
+
+```rust
+use zpdf::svg::display_list_to_svg;
+
+let svg = display_list_to_svg(&display_list, &fonts, &images, &Default::default());
+std::fs::write("page.svg", svg)?;
+```
+
+### WebAssembly
+
+```bash
+cd crates/zpdf-wasm
+bash build-web.sh
+python -m http.server -d www 8080
+```
+
+```javascript
+import init, { Pdf } from "./pkg/zpdf_wasm.js";
+await init();
+
+const pdf = Pdf.open(pdfBytes);
+const bitmap = pdf.render_page(0, 150.0 / 72.0);  // page 0, 150 DPI
+const text = pdf.page_text(0);
+const svg = pdf.page_svg(0);
+```
+
+### Creating a PDF from scratch
+
+```rust
+use zpdf::DocumentBuilder;
+
+let mut builder = DocumentBuilder::new();
+let page = builder.add_page(612.0, 792.0);                       // US Letter, points
+builder.add_text(page, "Hello, PDF!", 72.0, 700.0, "Helvetica", 24.0, (0.0, 0.0, 0.0))?;
+
+// Embedded fonts are automatically subset to the glyphs actually used.
+let font = builder.embed_font(std::fs::read("DejaVuSans.ttf")?)?;
+builder.add_text_embedded(page, "Embedded text", 72.0, 650.0, font, 14.0, (0.0, 0.3, 0.7))?;
+
+std::fs::write("hello.pdf", builder.build()?)?;
+```
+
 ## Architecture
 
-15-crate workspace with a strict one-direction dependency flow. **Render backends
+18-crate workspace with a strict one-direction dependency flow. **Render backends
 depend only on `zpdf-display-list`, never on the parser** — parsing and rendering stay
 fully decoupled.
 
@@ -185,7 +298,11 @@ zpdf-core            Shared types: ObjectId, PdfObject, Matrix, Rect, Error, Par
   ├─ zpdf-render          RenderBackend trait
   │   ├─ zpdf-render-cpu   tiny-skia backend
   │   └─ zpdf-render-wgpu  wgpu backend (+ winit viewer example)
-  ├─ zpdf-writer     Incremental PDF writer (annotations, modifications)
+  ├─ zpdf-writer     PDF authoring & editing: DocumentBuilder, incremental updates,
+  │                  merge, redaction, encryption, subsetting, linearization
+  ├─ zpdf-pptx-export  DisplayList → editable PowerPoint
+  ├─ zpdf-svg-export   DisplayList → vector-faithful SVG
+  ├─ zpdf-wasm       WebAssembly bindings (parse + render + text + SVG in browser/Node)
   ├─ zpdf-cli        CLI tool
   ├─ zpdf-viewer-gpui  Native desktop reader (GPUI; depends on the facade)
   └─ zpdf            Facade crate (re-exports; feature-gates cpu / gpu)
@@ -229,7 +346,17 @@ zpdf-core            Shared types: ObjectId, PdfObject, Matrix, Rect, Error, Par
 | JBIG2 / JPX (JPEG 2000) filters | ✅ |
 | Optional content groups / layers (`/OCG`, `/OCMD`, `/VE`) | ✅ |
 | Predefined + embedded CMaps, vertical writing (`WMode 1`) | ✅ |
-| Digital signatures: byte-range integrity + RSA/ECDSA cryptographic verification | ✅ (no cert chain / revocation) |
+| Digital signatures: byte-range integrity + RSA/ECDSA cryptographic verification | ✅ (+ opt-in cert-chain trust; no revocation) |
+| PDF creation from scratch (pages, text, images, paths, font embedding + subsetting) | ✅ |
+| Incremental update writing (annotations, forms, stamps, signing; encrypted docs too) | ✅ |
+| Encryption on save (AES-256 R6, RC4-128; permissions) | ✅ |
+| True redaction (content-stream excision + annotation removal) | ✅ |
+| Document merge incl. outlines, AcroForm fields, OCG configs | ✅ |
+| Linearization ("fast web view", Annex F) | ✅ |
+| PDF/A-1b / PDF/A-2b validation (best-effort rule engine) | ✅ |
+| PowerPoint (PPTX) export (editable text/shapes/images) | ✅ |
+| SVG export (vector-faithful paths/glyphs/clips/masks) | ✅ |
+| WebAssembly (parse + render + text + SVG in browser/Node) | ✅ |
 
 ## Dependencies
 
@@ -241,14 +368,22 @@ All pure Rust:
 | `tiny-skia` | CPU 2D rasterization |
 | `flate2` (`rust_backend`) | FlateDecode |
 | `zune-jpeg` | JPEG (DCTDecode) |
-| `aes` + `cbc` + `sha2` | AES decryption (RustCrypto) |
-| `rsa` + `p256` + `p384` | RSA/ECDSA signature verification (RustCrypto) |
+| `aes` + `cbc` + `sha2` | AES encryption/decryption (RustCrypto) |
+| `rsa` + `p256` + `p384` | RSA/ECDSA signing & verification (RustCrypto) |
+| `getrandom` | Key/salt/IV generation for encryption on save |
 | `image` | PNG I/O |
 | `winnow` | Parsing helpers |
 | `wgpu` + `lyon` + `pollster` | GPU rendering (`gpu-render` feature) |
+| `wasm-bindgen` | WebAssembly bindings (`zpdf-wasm`) |
+| `resvg` | SVG rasterizer (test dependency for SVG export fidelity) |
 | `winit` | Viewer example only (dev-dependency) |
 
 ## Development
+
+Contributions are welcome. Read [CONTRIBUTING.md](CONTRIBUTING.md) for project
+scope, development setup, test expectations, and the pull request process. For
+usage help, see [SUPPORT.md](SUPPORT.md). Report vulnerabilities privately as
+described in [SECURITY.md](SECURITY.md).
 
 ```bash
 cargo build                                   # CPU-only (default)
@@ -271,6 +406,10 @@ See [ROADMAP.md](ROADMAP.md).
   streams, interactive forms (AcroForm), optional content, ICC color management,
   JBIG2 + JPEG 2000, system-font fallback, composite-font CMaps + vertical
   writing)
+- **Writer toolkit** — done (document creation from scratch, incremental
+  updates incl. encrypted documents, encryption on save, true redaction,
+  full document merge, font subsetting + image downsampling, signature
+  creation + trust-chain verification, linearization, PDF/A validation)
 - **Robustness** — corrupt/adversarial-corpus pass: opens 426/618 of a
   malformed-PDF corpus (from 166), zero render panics, zero timeouts/hangs
 

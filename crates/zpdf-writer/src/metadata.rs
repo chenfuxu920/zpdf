@@ -5,8 +5,6 @@
 //! (the trailer keeps pointing at it); a direct or absent `/Info` is replaced
 //! by a fresh object the new trailer points at.
 
-use std::time::{SystemTime, UNIX_EPOCH};
-
 use zpdf_core::{ObjectId, PdfDict, PdfName, PdfObject, PdfString, Result};
 
 use crate::IncrementalWriter;
@@ -82,7 +80,7 @@ impl IncrementalWriter {
         match existing_id {
             Some(id) => self.overwrite_object(id, PdfObject::Dict(dict)),
             None => {
-                let (num, gen) = self.add_object(&PdfObject::Dict(dict));
+                let (num, gen) = self.try_add_object(&PdfObject::Dict(dict))?;
                 self.set_info_ref(ObjectId(num, gen as u16));
             }
         }
@@ -106,15 +104,20 @@ pub(crate) fn encode_text_string(s: &str) -> PdfString {
 
 /// The current UTC time as a PDF date string (`D:YYYYMMDDHHMMSSZ`).
 fn pdf_date_now() -> String {
-    let secs = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0);
+    format!("D:{}Z", pdf_date_now_raw())
+}
+
+/// The current UTC time as bare `YYYYMMDDHHMMSS` (no `D:` prefix/zone),
+/// shared with the signature `/M` date.
+pub(crate) fn pdf_date_now_raw() -> String {
+    // zpdf_core::time::unix_seconds is wasm-safe (epoch 0 on bare wasm32,
+    // where SystemTime::now() would panic).
+    let secs = zpdf_core::time::unix_seconds();
     let days = (secs / 86_400) as i64;
     let rem = secs % 86_400;
     let (h, m, s) = (rem / 3600, (rem % 3600) / 60, rem % 60);
     let (year, month, day) = civil_from_days(days);
-    format!("D:{year:04}{month:02}{day:02}{h:02}{m:02}{s:02}Z")
+    format!("{year:04}{month:02}{day:02}{h:02}{m:02}{s:02}")
 }
 
 /// Days-since-epoch → (year, month, day), Howard Hinnant's `civil_from_days`.

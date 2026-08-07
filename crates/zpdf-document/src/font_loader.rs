@@ -7,15 +7,32 @@ use crate::page::PdfPage;
 /// Load all fonts referenced by a page into a FontCache.
 pub fn load_page_fonts(file: &PdfFile, page: &PdfPage) -> FontCache {
     let mut cache = FontCache::new();
+    let max_bytes = file.limits().max_font_cache_bytes;
 
     for (name, &font_ref) in &page.resources.fonts {
         match load_single_font(file, font_ref) {
             Ok(font) => {
-                cache.insert(name.clone(), font);
+                if cache
+                    .try_insert_with_limit(name.clone(), font, max_bytes)
+                    .is_none()
+                {
+                    tracing::warn!(
+                        "font cache byte limit ({max_bytes}) or ID capacity reached; using placeholder for {name}"
+                    );
+                    let _ = cache.try_insert_with_limit(
+                        name.clone(),
+                        LoadedFont::new_placeholder(name.clone()),
+                        max_bytes,
+                    );
+                }
             }
             Err(e) => {
                 tracing::debug!("font {name} ({font_ref}): fallback - {e}");
-                cache.insert(name.clone(), LoadedFont::new_placeholder(name.clone()));
+                let _ = cache.try_insert_with_limit(
+                    name.clone(),
+                    LoadedFont::new_placeholder(name.clone()),
+                    max_bytes,
+                );
             }
         }
     }
@@ -59,19 +76,17 @@ fn substitute_hints(
     dict: &zpdf_core::PdfDict,
 ) -> zpdf_font::system::SubstituteHints {
     let mut hints = zpdf_font::system::SubstituteHints::default();
-    if let Ok(fd_ref) = dict.get_ref("FontDescriptor") {
-        if let Ok(fd) = file.resolve(fd_ref) {
-            if let Ok(fd) = fd.as_dict() {
-                if let Ok(flags) = fd.get_i64("Flags") {
-                    hints.fixed_pitch = flags & 1 != 0;
-                    hints.serif = flags & 2 != 0;
-                    hints.italic = flags & 64 != 0;
-                    hints.bold = flags & (1 << 18) != 0; // ForceBold
-                }
-                if let Ok(w) = fd.get_f64("StemV") {
-                    hints.bold |= w >= 160.0;
-                }
-            }
+    // /FontDescriptor must be indirect per spec, but AutoCAD and other producers
+    // inline it; resolve_dict accepts both forms.
+    if let Some(fd) = resolve_dict(file, dict, "FontDescriptor") {
+        if let Ok(flags) = fd.get_i64("Flags") {
+            hints.fixed_pitch = flags & 1 != 0;
+            hints.serif = flags & 2 != 0;
+            hints.italic = flags & 64 != 0;
+            hints.bold = flags & (1 << 18) != 0; // ForceBold
+        }
+        if let Ok(w) = fd.get_f64("StemV") {
+            hints.bold |= w >= 160.0;
         }
     }
     hints
@@ -168,14 +183,7 @@ fn builtin_symbol_encoding(base_font: &str) -> Option<zpdf_font::encoding::Encod
 /// Read the FontDescriptor /Flags and decide whether the font is symbolic
 /// (bit 3 set, bit 6 clear).
 fn font_descriptor_symbolic(file: &PdfFile, dict: &zpdf_core::PdfDict) -> bool {
-    let fd_ref = match dict.get_ref("FontDescriptor") {
-        Ok(r) => r,
-        Err(_) => return false,
-    };
-    let flags = file
-        .resolve(fd_ref)
-        .ok()
-        .and_then(|o| o.as_dict().ok().and_then(|d| d.get_i64("Flags").ok()));
+    let flags = resolve_dict(file, dict, "FontDescriptor").and_then(|d| d.get_i64("Flags").ok());
     matches!(flags, Some(f) if (f & 4) != 0 && (f & 32) == 0)
 }
 
@@ -185,13 +193,22 @@ fn font_descriptor_symbolic(file: &PdfFile, dict: &zpdf_core::PdfDict) -> bool {
 fn font_descriptor_dict(file: &PdfFile, dict: &zpdf_core::PdfDict) -> Option<zpdf_core::PdfDict> {
     let host = if dict.get_name("Subtype").unwrap_or("") == "Type0" {
         let descendants = resolve_array(file, dict, "DescendantFonts")?;
-        let desc_ref = descendants.first()?.as_ref().ok()?;
-        file.resolve(desc_ref).ok()?.as_dict().ok()?.clone()
+        descendant_cid_dict(file, &descendants)?
     } else {
         dict.clone()
     };
-    let fd_ref = host.get_ref("FontDescriptor").ok()?;
-    file.resolve(fd_ref).ok()?.as_dict().ok().cloned()
+    resolve_dict(file, &host, "FontDescriptor")
+}
+
+/// The first /DescendantFonts entry as a dict. The spec requires an indirect
+/// reference, but AutoCAD and other producers inline the CIDFont dict directly
+/// in the array; accept both forms.
+fn descendant_cid_dict(file: &PdfFile, descendants: &[PdfObject]) -> Option<zpdf_core::PdfDict> {
+    match descendants.first()? {
+        PdfObject::Dict(d) => Some(d.clone()),
+        PdfObject::Ref(r) => file.resolve(*r).ok()?.as_dict().ok().cloned(),
+        _ => None,
+    }
 }
 
 /// Map a `/FontStretch` name to its OpenType `wdth`-axis percentage (Table 122).
@@ -269,15 +286,15 @@ fn default_simple_base(subtype: &str) -> &'static zpdf_font::encoding::EncodingT
 
 fn apply_differences(enc_dict: &zpdf_core::PdfDict, encoding: &mut zpdf_font::encoding::Encoding) {
     if let Ok(diffs) = enc_dict.get_array("Differences") {
-        let mut code = 0u32;
+        let mut code = Some(0u16);
         for obj in diffs {
             match obj {
-                PdfObject::Integer(n) => code = (*n).max(0) as u32,
+                PdfObject::Integer(n) => code = u8::try_from(*n).ok().map(u16::from),
                 PdfObject::Name(name) => {
-                    if code <= 255 {
-                        encoding.apply_difference(code as u8, name.as_str());
+                    if let Some(current) = code {
+                        encoding.apply_difference(current as u8, name.as_str());
+                        code = current.checked_add(1).filter(|&next| next <= 255);
                     }
-                    code += 1;
                 }
                 _ => {}
             }
@@ -309,9 +326,9 @@ fn parse_type0_encoding(file: &PdfFile, dict: &zpdf_core::PdfDict) -> zpdf_font:
                 CidCMap::predefined(n.as_str()).unwrap_or_else(|| identity_fallback(n.as_str()))
             }
             Ok(PdfObject::Stream(s)) => {
-                let data = file
-                    .resolve_stream_data(*r)
-                    .or_else(|_| zpdf_parser::filters::decode_stream(&s.data, &s.dict));
+                let data = file.resolve_stream_data(*r).or_else(|_| {
+                    zpdf_parser::filters::decode_stream_with_limits(&s.data, &s.dict, file.limits())
+                });
                 let mut cmap = match data {
                     Ok(d) => CidCMap::parse(&d),
                     Err(e) => {
@@ -349,13 +366,11 @@ fn load_type0_font(
     // /DescendantFonts is commonly an indirect reference to the array.
     let descendants = resolve_array(file, dict, "DescendantFonts")
         .ok_or_else(|| zpdf_core::Error::MissingKey("DescendantFonts".into()))?;
-    let desc_ref = descendants
-        .first()
-        .ok_or_else(|| zpdf_core::Error::MissingKey("DescendantFonts[0]".into()))?
-        .as_ref()?;
-
-    let desc_obj = file.resolve(desc_ref)?;
-    let desc_dict = desc_obj.as_dict()?;
+    // /DescendantFonts is commonly an indirect reference to the array; the
+    // CIDFont entry itself may also be inlined (AutoCAD) instead of a ref.
+    let desc_dict = descendant_cid_dict(file, &descendants)
+        .ok_or_else(|| zpdf_core::Error::MissingKey("DescendantFonts[0]".into()))?;
+    let desc_dict = &desc_dict;
 
     let mut cid_widths = parse_cid_widths(file, desc_dict);
     parse_cid_w2(file, desc_dict, &mut cid_widths);
@@ -512,6 +527,26 @@ fn load_truetype_font(
     }
 }
 
+fn type3_differences(diffs: &[PdfObject]) -> Vec<String> {
+    let mut encoding = Vec::new();
+    let mut current = Some(0usize);
+    for obj in diffs {
+        match obj {
+            PdfObject::Integer(n) => {
+                current = usize::try_from(*n).ok().filter(|&code| code <= 255);
+            }
+            PdfObject::Name(name) => {
+                let Some(code) = current else { continue };
+                encoding.resize(code + 1, String::new());
+                encoding[code] = name.0.clone();
+                current = code.checked_add(1).filter(|&next| next <= 255);
+            }
+            _ => {}
+        }
+    }
+    encoding
+}
+
 fn load_type3_font(
     file: &PdfFile,
     dict: &zpdf_core::PdfDict,
@@ -539,32 +574,25 @@ fn load_type3_font(
     let mut encoding = Vec::new();
     if let Some(enc_dict) = resolve_dict(file, dict, "Encoding") {
         if let Some(diffs) = resolve_array(file, &enc_dict, "Differences") {
-            let mut current_code = 0usize;
-            for obj in &diffs {
-                match obj {
-                    PdfObject::Integer(n) => {
-                        current_code = *n as usize;
-                        while encoding.len() < current_code {
-                            encoding.push(String::new());
-                        }
-                    }
-                    PdfObject::Name(n) => {
-                        while encoding.len() <= current_code {
-                            encoding.push(String::new());
-                        }
-                        encoding[current_code] = n.0.clone();
-                        current_code += 1;
-                    }
-                    _ => {}
-                }
-            }
+            encoding = type3_differences(&diffs);
         }
     }
 
     // CharProcs: name → stream ref
     let mut char_procs = std::collections::HashMap::new();
+    let encoded_names: std::collections::HashSet<&str> = encoding
+        .iter()
+        .map(String::as_str)
+        .filter(|name| !name.is_empty())
+        .collect();
     if let Some(cp_dict) = resolve_dict(file, dict, "CharProcs") {
         for (name, obj) in &cp_dict.0 {
+            if char_procs.len() >= encoded_names.len() {
+                break;
+            }
+            if !encoded_names.contains(name.as_str()) {
+                continue;
+            }
             if let PdfObject::Ref(r) = obj {
                 if let Ok(data) = file.resolve_stream_data(*r) {
                     char_procs.insert(name.0.clone(), Arc::from(data));
@@ -574,10 +602,16 @@ fn load_type3_font(
     }
 
     // Widths
-    let first_char = dict.get_i64("FirstChar").unwrap_or(0) as u16;
+    let first_char = dict
+        .get_i64("FirstChar")
+        .ok()
+        .and_then(|n| u8::try_from(n).ok())
+        .map(u16::from)
+        .unwrap_or(0);
     let widths: Vec<f64> = resolve_array(file, dict, "Widths")
         .unwrap_or_default()
         .iter()
+        .take(256)
         .map(|o| o.as_f64().unwrap_or(0.0))
         .collect();
 
@@ -641,9 +675,7 @@ fn load_type1_font(
 
 /// Extract embedded font binary from FontDescriptor → FontFile2 (TrueType).
 fn extract_font_file(file: &PdfFile, cid_dict: &zpdf_core::PdfDict) -> Option<Vec<u8>> {
-    let fd_ref = cid_dict.get_ref("FontDescriptor").ok()?;
-    let fd_obj = file.resolve(fd_ref).ok()?;
-    let fd_dict = fd_obj.as_dict().ok()?;
+    let fd_dict = resolve_dict(file, cid_dict, "FontDescriptor")?;
 
     // Try FontFile2 (TrueType), then FontFile3 (OpenType/CFF), then FontFile (Type1)
     for key in &["FontFile2", "FontFile3", "FontFile"] {
@@ -662,9 +694,7 @@ fn extract_font_file_from_descriptor(
     file: &PdfFile,
     font_dict: &zpdf_core::PdfDict,
 ) -> Option<Vec<u8>> {
-    let fd_ref = font_dict.get_ref("FontDescriptor").ok()?;
-    let fd_obj = file.resolve(fd_ref).ok()?;
-    let fd_dict = fd_obj.as_dict().ok()?;
+    let fd_dict = resolve_dict(file, font_dict, "FontDescriptor")?;
 
     for key in &["FontFile2", "FontFile3", "FontFile"] {
         if let Ok(ff_ref) = fd_dict.get_ref(key) {
@@ -722,20 +752,36 @@ fn parse_cid_widths(file: &PdfFile, dict: &zpdf_core::PdfDict) -> CidWidths {
 
     let mut i = 0;
     while i < w_array.len() {
-        let cid_start = match w_array[i].as_i64() {
-            Ok(v) => v as u16,
-            Err(_) => break,
+        let cid_start = match w_array[i].as_i64().ok().and_then(|v| u16::try_from(v).ok()) {
+            Some(v) => v,
+            None => break,
         };
         i += 1;
         if i >= w_array.len() {
             break;
         }
 
-        match &w_array[i] {
+        // In the `[cid [w1 w2 ...]]` form the width sub-array is frequently an
+        // *indirect* reference (AutoCAD/nanoCAD export /W this way). Resolve one
+        // level so the `PdfObject::Array` arm below sees it; otherwise the entry
+        // fell through to `_ => i += 1`, the sub-array was skipped, and every CID
+        // in the range silently defaulted to /DW — breaking advances (and thus
+        // inter-glyph spacing), so the text drifts.
+        let resolved = if let PdfObject::Ref(id) = &w_array[i] {
+            file.resolve(*id).ok()
+        } else {
+            None
+        };
+        let entry = resolved.as_ref().unwrap_or(&w_array[i]);
+
+        match entry {
             PdfObject::Array(arr) => {
                 // [cid_start [w1 w2 w3 ...]]
                 for (j, obj) in arr.iter().enumerate() {
-                    let Some(cid) = cid_start.checked_add(j as u16) else {
+                    let Some(cid) = u16::try_from(j)
+                        .ok()
+                        .and_then(|delta| cid_start.checked_add(delta))
+                    else {
                         break;
                     };
                     if let Ok(w) = obj.as_f64() {
@@ -746,7 +792,11 @@ fn parse_cid_widths(file: &PdfFile, dict: &zpdf_core::PdfDict) -> CidWidths {
             }
             PdfObject::Integer(_) | PdfObject::Real(_) => {
                 // [cid_start cid_end width]
-                let cid_end = w_array[i].as_i64().unwrap_or(cid_start as i64) as u16;
+                let cid_end = entry
+                    .as_i64()
+                    .ok()
+                    .and_then(|v| u16::try_from(v).ok())
+                    .unwrap_or(cid_start);
                 i += 1;
                 if i < w_array.len() {
                     let w = w_array[i].as_f64().unwrap_or(dw);
@@ -779,9 +829,13 @@ fn parse_cid_w2(file: &PdfFile, dict: &zpdf_core::PdfDict, widths: &mut CidWidth
 fn apply_w2_array(w2_array: &[PdfObject], widths: &mut CidWidths) {
     let mut i = 0;
     while i < w2_array.len() {
-        let cid_start = match w2_array[i].as_i64() {
-            Ok(v) => v as u16,
-            Err(_) => break,
+        let cid_start = match w2_array[i]
+            .as_i64()
+            .ok()
+            .and_then(|v| u16::try_from(v).ok())
+        {
+            Some(v) => v,
+            None => break,
         };
         i += 1;
         if i >= w2_array.len() {
@@ -798,7 +852,10 @@ fn apply_w2_array(w2_array: &[PdfObject], widths: &mut CidWidths) {
                     else {
                         break;
                     };
-                    let Some(cid) = cid_start.checked_add((k / 3) as u16) else {
+                    let Some(cid) = u16::try_from(k / 3)
+                        .ok()
+                        .and_then(|delta| cid_start.checked_add(delta))
+                    else {
                         break;
                     };
                     widths.set_v(cid, w1y, vx, vy);
@@ -808,7 +865,11 @@ fn apply_w2_array(w2_array: &[PdfObject], widths: &mut CidWidths) {
             }
             PdfObject::Integer(_) | PdfObject::Real(_) => {
                 // Range form: cFirst cLast w1y vx vy.
-                let cid_end = w2_array[i].as_i64().unwrap_or(cid_start as i64) as u16;
+                let cid_end = w2_array[i]
+                    .as_i64()
+                    .ok()
+                    .and_then(|v| u16::try_from(v).ok())
+                    .unwrap_or(cid_start);
                 if i + 3 < w2_array.len() {
                     let (Ok(w1y), Ok(vx), Ok(vy)) = (
                         w2_array[i + 1].as_f64(),
@@ -833,12 +894,21 @@ fn apply_w2_array(w2_array: &[PdfObject], widths: &mut CidWidths) {
 }
 
 fn parse_simple_widths(file: &PdfFile, dict: &zpdf_core::PdfDict) -> CidWidths {
-    let first_char = dict.get_i64("FirstChar").unwrap_or(0) as u16;
+    let first_char = dict
+        .get_i64("FirstChar")
+        .ok()
+        .and_then(|v| u8::try_from(v).ok())
+        .map(u16::from)
+        .unwrap_or(0);
     let mut widths = CidWidths::new(1000.0);
 
     if let Some(arr) = resolve_array(file, dict, "Widths") {
-        for (j, obj) in arr.iter().enumerate() {
-            let Some(code) = first_char.checked_add(j as u16) else {
+        for (j, obj) in arr.iter().take(256).enumerate() {
+            let Some(code) = u16::try_from(j)
+                .ok()
+                .and_then(|delta| first_char.checked_add(delta))
+                .filter(|&code| code <= 255)
+            else {
                 break;
             };
             if let Ok(w) = obj.as_f64() {
@@ -902,5 +972,37 @@ mod tests {
         let mut w = CidWidths::new(1000.0);
         apply_w2_array(&arr, &mut w);
         assert_eq!(w.get_v(10), None);
+    }
+
+    #[test]
+    fn type3_differences_reject_out_of_range_codes_without_growth() {
+        let name = |s: &str| PdfObject::Name(zpdf_core::PdfName::new(s));
+        let diffs = vec![
+            int(-1),
+            name("ignored-negative"),
+            int(i64::MAX),
+            name("ignored-huge"),
+            int(255),
+            name("last"),
+            name("past-end"),
+        ];
+        let encoding = type3_differences(&diffs);
+        assert_eq!(encoding.len(), 256);
+        assert_eq!(encoding[255], "last");
+    }
+
+    #[test]
+    fn simple_differences_do_not_overflow_after_huge_code() {
+        let mut dict = zpdf_core::PdfDict::new();
+        dict.insert(
+            zpdf_core::PdfName::new("Differences"),
+            PdfObject::Array(vec![
+                int(i64::MAX),
+                PdfObject::Name(zpdf_core::PdfName::new("ignored")),
+            ]),
+        );
+        let mut encoding =
+            zpdf_font::encoding::Encoding::from_base(&zpdf_font::encoding::STANDARD_ENCODING);
+        apply_differences(&dict, &mut encoding);
     }
 }
