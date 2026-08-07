@@ -9,6 +9,32 @@
 Pure-Rust PDF parsing and rendering, with interchangeable CPU (tiny-skia) and
 GPU (wgpu) renderers whose output matches within <1% of pixels.
 
+## Fork differences
+
+This fork tracks upstream [Xero-Team/zpdf](https://github.com/Xero-Team/zpdf)
+and carries one additional fix area beyond upstream `main`: **CJK CID font
+glyph-width correction** in `zpdf-font`. Chinese invoice / ticket PDFs use
+Type0 CID fonts (GBK-EUC-H / Identity-H) whose `/W` array often omits ASCII
+CIDs; with only `/DW = 1000` (full em) to fall back on, Latin letters and
+digits rendered twice as wide as they should. Three commits fix this:
+
+- **`98005f6`** — `CidWidths::get` falls back to `0.5 × /DW` for ASCII CIDs
+  (0x20–0x7E) when `/W` misses, matching the half-width ratio of CJK fonts'
+  Latin glyphs (SimSun/SimHei/…). CJK CIDs keep the full `/DW`.
+- **`f6a0412`** — widens the fallback range to `1..=0x7E` so it also covers
+  legacy predefined CJK CMaps (GBK-EUC-H/B5pc): their ASCII bytes 0x20–0x7E
+  map to CID 1–95, so digits/letters previously fell through to `/DW`.
+- **`911d61d`** — for Identity-H subset fonts with embedded TrueType data,
+  `glyph_advance` consults the font's `hmtx` table **before** the ASCII
+  half-width heuristic, so small sequential CJK GIDs (1–60 in a 61-glyph
+  subset) are no longer wrongly halved. The heuristic remains only as a
+  last-resort for non-embedded fonts and legacy CMaps.
+
+Complementary upstream fixes (indirect `/W` sub-array resolution, inline
+`/FontDescriptor` CID dicts, merged via `upstream/main`) resolve more
+explicit widths; the fork's explicit `/W` entry always wins over the
+heuristic. Covered by unit tests in `zpdf-font` (`cargo test -p zpdf-font`).
+
 ## Features
 
 - **Pure Rust** — zero C/C++ dependencies, fully safe.
